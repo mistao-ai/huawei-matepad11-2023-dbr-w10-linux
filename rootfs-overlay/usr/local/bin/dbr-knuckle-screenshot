@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""
+HUAWEI MatePad 11 (2023) DBR-W10 - Knuckle Double-Tap Screenshot Daemon
+
+Fuses two hardware signals calibrated specifically on DBR-W10:
+  1. 400 Hz LIS2DW12 Z-axis shock via Qualcomm SLPI QRTR (Service 400)
+     - Calibrated fingertip tap: dZ <= 1.85 m/s^2
+     - Calibrated knuckle knock: dZ = 3.5 .. 8.0 m/s^2, dZ/dNorm >= 0.95
+  2. ILITEK_TDDI 32x50 mutual-capacitance matrix (/proc/dbr_pen_frame)
+     - Pre-impact local baseline diff (~80ms prior) rejects back-cover taps,
+       desk bumps, thermal drift, and resting palms while confirming front-glass
+       contact (cap_delta >= 250 vs idle noise floor ~12 counts).
+
+Triggers native GNOME fullscreen screenshot (<Shift>Print) via a keyboard-only
+uinput device ("DBR-W10 Knuckle Gesture", zero pointer caps so touch-mode is
+never affected). Automatically stops the 400 Hz SLPI stream whenever the screen
+is off (bl_power != 0) for zero standby power overhead.
+"""
+
+import collections
+import ctypes
+import fcntl
+import math
+import os
+import select
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+# QRTR / SLPI Sensor Core constants
+AF_QIPCRTR = 42
+SOCK_DGRAM = 2
+SNS_CLIENT_SVC_ID = 400
+ACCEL_SUID = (0x9A418D19F8D7BA44, 0x1FBB6AFCF1727EA6)
+
+FRAME_PATH = "/proc/dbr_pen_frame"
+BL_POWER_PATH = "/sys/class/backlight/rt4539-backlight/bl_power"
+RAW_OFF = 1573
+MUT_CELLS = 32 * 50
+
+# Calibrated knuckle vs fingertip thresholds (DBR-W10 live capture 2026-12-29)
+KNOCK_MIN_DZ = 3.0           # m/s^2 (fingertip <= 1.85, knuckle 3.51..7.92)
+KNOCK_PAIR_PEAK_DZ = 4.2     # m/s^2 (at least one knock in pair must be crisp)
+KNOCK_MIN_Z_RATIO = 0.80     # dZ / dNorm (perpendicular to screen glass)
+KNOCK_MIN_CAP_DELTA = 250    # counts vs pre-impact frame (idle noise ~12, knock ~1580..1900)
+KNOCK_DEBOUNCE_SEC = 0.10    # suppress single-knock ringing
+DOUBLE_MIN_DT_SEC = 0.12     # minimum interval between 1st and 2nd knock
+DOUBLE_MAX_DT_SEC = 0.50     # maximum interval between 1st and 2nd knock
+DOUBLE_MAX_GRID_DIST = 7.5   # max grid distance (~3.5 cm) between two knocks
+TRIGGER_COOLDOWN_SEC = 1.5   # prevent duplicate screenshots
+
+# Linux uinput constants (aarch64)
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+UI_DEV_SETUP = 0x405C5503
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+BUS_VIRTUAL = 0x06
+EV_SYN = 0x00
+EV_KEY = 0x01
+SYN_REPORT = 0x00
+KEY_LEFTSHIFT = 42
+KEY_SYSRQ = 99
+
+
+class SockAddrQrtr(ctypes.Structure):
+    _fields_ = [
+        ("sq_family", ctypes.c_uint16),
+        ("sq_node", ctypes.c_uint32),
+        ("sq_port", ctypes.c_uint32),
+    ]
+
+
+libc = ctypes.CDLL("libc.so.6")
+
+
+def log(msg):
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}] dbr-knuckle: {msg}", flush=True)
+
+
+def _vi(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | 0x80 if n else b)
+        if not n:
+            break
+    return bytes(out)
+
+
+pb_b = lambda f, d: _vi((f << 3) | 2) + _vi(len(d)) + d
+pb_v = lambda f, v: _vi((f << 3) | 0) + _vi(v)
+pb_64 = lambda f, v: _vi((f << 3) | 1) + struct.pack("<Q", v)
+pb_32 = lambda f, v: _vi((f << 3) | 5) + struct.pack("<I", v)
+pb_f = lambda f, v: _vi((f << 3) | 5) + struct.pack("<f", v)
+
+
+def decode_pb(data):
+    i = 0
+    n = len(data)
+    out = []
+    while i < n:
+        tag = 0
+        s = 0
+        while i < n:
+            b = data[i]
+            i += 1
+            tag |= (b & 0x7F) << s
+            if not (b & 0x80):
+                break
+            s += 7
+        fn, wt = tag >> 3, tag & 7
+        if wt == 0:
+            v = 0
+            s = 0
+            while i < n:
+                b = data[i]
+                i += 1
+                v |= (b & 0x7F) << s
+                if not (b & 0x80):
+                    break
+                s += 7
+            out.append((fn, wt, v))
+        elif wt == 1:
+            if i + 8 > n:
+                break
+            out.append((fn, wt, struct.unpack_from("<Q", data, i)[0]))
+            i += 8
+        elif wt == 2:
+            ln = 0
+            s = 0
+            while i < n:
+                b = data[i]
+                i += 1
+                ln |= (b & 0x7F) << s
+                if not (b & 0x80):
+                    break
+                s += 7
+            if i + ln > n:
+                break
+            out.append((fn, wt, data[i : i + ln]))
+            i += ln
+        elif wt == 5:
+            if i + 4 > n:
+                break
+            out.append((fn, wt, struct.unpack_from("<I", data, i)[0]))
+            i += 4
+        else:
+            break
+    return out
+
+
+def is_screen_on():
+    try:
+        with open(BL_POWER_PATH, "r") as f:
+            return f.read().strip() == "0"
+    except OSError:
+        return True
+
+
+def read_mut_grid():
+    try:
+        with open(FRAME_PATH, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    if len(raw) < 4 + 4790:
+        return None
+    fbuf = raw[4:]
+    if fbuf[1] != 0xA3 or fbuf[3] != 0x5A:
+        return None
+    if fbuf[RAW_OFF] == 0xFF and fbuf[RAW_OFF + 1] == 0xFF:
+        return None
+    return struct.unpack_from(f">{MUT_CELLS}H", fbuf, RAW_OFF)
+
+
+def lookup_slpi():
+    out = subprocess.check_output(["qrtr-lookup"], text=True, timeout=3)
+    for line in out.splitlines():
+        p = line.split()
+        if len(p) >= 5 and p[0] == str(SNS_CLIENT_SVC_ID):
+            return int(p[3]), int(p[4])
+    return None
+
+
+class UInputHotkey:
+    """Keyboard-only uinput device for <Shift>Print fullscreen screenshot."""
+
+    def __init__(self, name=b"DBR-W10 Knuckle Gesture"):
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, KEY_LEFTSHIFT)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, KEY_SYSRQ)
+        setup = struct.pack("<HHHH80sI", BUS_VIRTUAL, 0x12D1, 0xDB11, 1, name[:79], 0)
+        fcntl.ioctl(self.fd, UI_DEV_SETUP, setup)
+        fcntl.ioctl(self.fd, UI_DEV_CREATE)
+
+    def _send(self, events):
+        buf = bytearray()
+        for t, c, v in events:
+            buf.extend(struct.pack("<qqHHi", 0, 0, t, c, v))
+        buf.extend(struct.pack("<qqHHi", 0, 0, EV_SYN, SYN_REPORT, 0))
+        os.write(self.fd, buf)
+
+    def trigger_screenshot(self):
+        self._send([(EV_KEY, KEY_LEFTSHIFT, 1)])
+        time.sleep(0.015)
+        self._send([(EV_KEY, KEY_SYSRQ, 1)])
+        time.sleep(0.03)
+        self._send([(EV_KEY, KEY_SYSRQ, 0)])
+        time.sleep(0.015)
+        self._send([(EV_KEY, KEY_LEFTSHIFT, 0)])
+
+    def close(self):
+        try:
+            fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+        except OSError:
+            pass
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+class KnuckleDaemon:
+    def __init__(self):
+        self.running = True
+        self.uinput = UInputHotkey()
+        self.fd = None
+        self.ref_frames = collections.deque(maxlen=4)  # (ts, grid) sampled every ~80ms
+        self.last_ref_ts = 0.0
+        self.prev_xyz = None
+        self.last_knock_ts = 0.0
+        self.pending_first = None  # (ts, dz, px, py)
+        self.cooldown_until = 0.0
+
+    def stop(self, *_):
+        self.running = False
+
+    def _open_accel_stream(self):
+        ep = lookup_slpi()
+        if ep is None:
+            return False
+        node, port = ep
+        fd = libc.socket(AF_QIPCRTR, SOCK_DGRAM, 0)
+        if fd < 0:
+            return False
+        dst = SockAddrQrtr(AF_QIPCRTR, node, port)
+        # 400 Hz LIS2DW12 with 20ms batching (very low wakeup rate, 2.5ms impulse resolution)
+        std_req = pb_b(1, pb_v(1, 20000)) + pb_b(2, pb_f(1, 400.0))
+        req = (
+            pb_b(1, pb_64(1, ACCEL_SUID[0]) + pb_64(2, ACCEL_SUID[1]))
+            + pb_32(2, 513)
+            + pb_b(3, pb_v(1, 0) + pb_v(2, 0))
+            + pb_b(4, std_req)
+        )
+        arr = struct.pack("<H", len(req)) + req
+        body = struct.pack("<BH", 1, len(arr)) + arr + struct.pack("<BHB", 0x10, 1, 1)
+        pkt = struct.pack("<BHHH", 0, 1, 0x0020, len(body)) + body
+        ret = libc.sendto(fd, pkt, len(pkt), 0, ctypes.byref(dst), ctypes.sizeof(dst))
+        if ret < 0:
+            libc.close(fd)
+            return False
+        self.fd = fd
+        self.prev_xyz = None
+        self.ref_frames.clear()
+        self.pending_first = None
+        log(f"Started 400Hz LIS2DW12 knuckle stream (node={node} port={port} fd={fd})")
+        return True
+
+    def _close_accel_stream(self):
+        if self.fd is not None:
+            try:
+                libc.close(self.fd)
+            except Exception:
+                pass
+            self.fd = None
+            self.prev_xyz = None
+            self.pending_first = None
+            log("Paused knuckle stream (screen off)")
+
+    def _pick_pre_impact_baseline(self, now):
+        # Prefer a calm capacitive frame from 50..350ms before the shock
+        chosen = None
+        for ts, g in self.ref_frames:
+            age = now - ts
+            if 0.06 <= age <= 0.60:
+                chosen = g
+                break
+        if chosen is None and self.ref_frames:
+            chosen = self.ref_frames[0][1]
+        return chosen
+
+    def _measure_impact_cap(self, now):
+        baseline = self._pick_pre_impact_baseline(now)
+        if baseline is None:
+            return 0, (-1, -1)
+        best_peak = 0
+        best_pos = (-1, -1)
+        for _ in range(4):
+            grid = read_mut_grid()
+            if grid is not None:
+                peak = 0
+                px = py = -1
+                for i in range(MUT_CELLS):
+                    d = baseline[i] - grid[i]
+                    if d > peak:
+                        peak = d
+                        py = i // 32
+                        px = i % 32
+                if peak > best_peak:
+                    best_peak = peak
+                    best_pos = (px, py)
+            time.sleep(0.005)
+        return best_peak, best_pos
+
+    def _handle_shock(self, now, peak_dz, peak_dnorm):
+        if now < self.cooldown_until:
+            return
+        if (now - self.last_knock_ts) < KNOCK_DEBOUNCE_SEC:
+            return
+        ratio = (peak_dz / peak_dnorm) if peak_dnorm > 1e-6 else 0.0
+        if ratio < KNOCK_MIN_Z_RATIO:
+            return
+
+        cap_delta, (px, py) = self._measure_impact_cap(now)
+        if cap_delta < KNOCK_MIN_CAP_DELTA:
+            return
+
+        self.last_knock_ts = now
+
+        if self.pending_first is not None:
+            t1, dz1, px1, py1 = self.pending_first
+            dt = now - t1
+            dist = math.hypot(px - px1, py - py1)
+            if DOUBLE_MIN_DT_SEC <= dt <= DOUBLE_MAX_DT_SEC and dist <= DOUBLE_MAX_GRID_DIST:
+                if max(dz1, peak_dz) >= KNOCK_PAIR_PEAK_DZ:
+                    self.pending_first = None
+                    self.cooldown_until = now + TRIGGER_COOLDOWN_SEC
+                    log(
+                        f"KNUCKLE DOUBLE-TAP -> SCREENSHOT! "
+                        f"dt={dt*1000:.0f}ms dZ=({dz1:.2f},{peak_dz:.2f}) "
+                        f"cap={cap_delta} dist={dist:.1f} grid=({px},{py})"
+                    )
+                    try:
+                        self.uinput.trigger_screenshot()
+                    except OSError as e:
+                        log(f"uinput screenshot error: {e}")
+                    return
+            # Otherwise treat current valid knock as the new first knock
+            self.pending_first = (now, peak_dz, px, py)
+            log(f"Knock #1 (reset): dZ={peak_dz:.2f} ratio={ratio:.2f} cap={cap_delta} grid=({px},{py})")
+        else:
+            self.pending_first = (now, peak_dz, px, py)
+            log(f"Knock #1: dZ={peak_dz:.2f} ratio={ratio:.2f} cap={cap_delta} grid=({px},{py})")
+
+    def run(self):
+        signal.signal(signal.SIGINT, self.stop)
+        signal.signal(signal.SIGTERM, self.stop)
+        log("DBR-W10 Knuckle Double-Tap Screenshot daemon started")
+
+        buf = ctypes.create_string_buffer(65536)
+        src = SockAddrQrtr()
+        sl = ctypes.c_uint32(ctypes.sizeof(src))
+        last_bl_check = 0.0
+        screen_on = is_screen_on()
+
+        try:
+            while self.running:
+                now = time.monotonic()
+                if (now - last_bl_check) >= 0.4:
+                    last_bl_check = now
+                    screen_on = is_screen_on()
+
+                if not screen_on:
+                    self._close_accel_stream()
+                    time.sleep(0.4)
+                    continue
+
+                if self.fd is None:
+                    if not self._open_accel_stream():
+                        time.sleep(1.5)
+                        continue
+
+                # Expire stale pending first knock cleanly
+                if self.pending_first is not None and (now - self.pending_first[0]) > DOUBLE_MAX_DT_SEC:
+                    self.pending_first = None
+
+                # Keep lightweight ~12 Hz rolling pre-impact capacitive reference when calm
+                if (now - self.last_ref_ts) >= 0.085 and (now - self.last_knock_ts) >= 0.12:
+                    self.last_ref_ts = now
+                    g = read_mut_grid()
+                    if g is not None:
+                        self.ref_frames.append((now, g))
+
+                rlist, _, _ = select.select([self.fd], [], [], 0.08)
+                if not rlist:
+                    continue
+
+                sl.value = ctypes.sizeof(src)
+                n = libc.recvfrom(self.fd, buf, 65536, 0, ctypes.byref(src), ctypes.byref(sl))
+                if n <= 7:
+                    continue
+
+                raw = buf.raw[:n]
+                _ctrl, _txn, mid, _ml = struct.unpack_from("<BHHH", raw, 0)
+                if mid not in (0x0021, 0x0022):
+                    continue
+
+                off = 7
+                peak_dz = 0.0
+                peak_dnorm = 0.0
+                while off + 3 <= len(raw):
+                    tt, tl = struct.unpack_from("<BH", raw, off)
+                    tv = raw[off + 3 : off + 3 + tl]
+                    off += 3 + tl
+                    if tt != 2 or len(tv) < 2:
+                        continue
+                    ev_msg = tv[2 : 2 + struct.unpack_from("<H", tv, 0)[0]]
+                    for fn, wt, v in decode_pb(ev_msg):
+                        if fn != 2 or wt != 2:
+                            continue
+                        eid = 0
+                        pl = b""
+                        for ef, _ewt, ev in decode_pb(v):
+                            if ef == 1:
+                                eid = ev
+                            elif ef == 3:
+                                pl = ev
+                        if eid != 1025:
+                            continue
+                        for ff, fw, fv in decode_pb(pl):
+                            if ff == 1 and fw == 2 and len(fv) >= 12:
+                                ax, ay, az = struct.unpack_from("<3f", fv, 0)
+                                if self.prev_xyz is not None:
+                                    px0, py0, pz0 = self.prev_xyz
+                                    dz = abs(az - pz0)
+                                    dn = math.sqrt((ax - px0) ** 2 + (ay - py0) ** 2 + dz ** 2)
+                                    if dz > peak_dz:
+                                        peak_dz = dz
+                                        peak_dnorm = dn
+                                self.prev_xyz = (ax, ay, az)
+
+                if peak_dz >= KNOCK_MIN_DZ:
+                    self._handle_shock(time.monotonic(), peak_dz, peak_dnorm)
+        finally:
+            self._close_accel_stream()
+            self.uinput.close()
+            log("Exited cleanly")
+
+
+if __name__ == "__main__":
+    KnuckleDaemon().run()

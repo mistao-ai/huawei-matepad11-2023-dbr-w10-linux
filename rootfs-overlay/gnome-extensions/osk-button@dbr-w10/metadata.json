@@ -1,7 +1,8 @@
 {
   "uuid": "osk-button@dbr-w10",
-  "name": "Top Bar Virtual Keyboard Button",
-  "description": "Adds a one-tap virtual keyboard toggle button to the GNOME top bar while preserving automatic OSK pop-up.",
+  "name": "DBR-W10 Tablet Controls",
+  "description": "Clickable sun-with-A auto-brightness icon on the brightness slider with silky 60fps perceptual dimming, guaranteed lock-screen OSK, and Bluetooth-mouse-friendly auto-rotation.",
   "shell-version": ["50", "49", "48", "47", "46", "45"],
-  "version": 1
+  "session-modes": ["user", "unlock-dialog"],
+  "version": 3
 }

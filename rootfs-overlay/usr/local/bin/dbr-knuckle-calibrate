@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""
+HUAWEI MatePad 11 (2023) DBR-W10 - Knuckle vs Fingertip Calibration Recorder
+
+Records 400 Hz LIS2DW12 accelerometer Z-axis impulses alongside ILITEK_TDDI
+32x50 raw mutual-capacitance matrix (/proc/dbr_pen_frame) dips for 12 seconds.
+
+Usage on tablet:
+  python3 dbr-knuckle-calibrate.py [seconds]
+"""
+
+import ctypes
+import select
+import struct
+import subprocess
+import sys
+import time
+
+AF_QIPCRTR = 42
+SOCK_DGRAM = 2
+SNS_CLIENT_SVC_ID = 400
+ACCEL_SUID = (0x9A418D19F8D7BA44, 0x1FBB6AFCF1727EA6)
+FRAME_PATH = "/proc/dbr_pen_frame"
+RAW_OFF = 1573
+MUT_CELLS = 32 * 50
+
+
+class SockAddrQrtr(ctypes.Structure):
+    _fields_ = [
+        ("sq_family", ctypes.c_uint16),
+        ("sq_node", ctypes.c_uint32),
+        ("sq_port", ctypes.c_uint32),
+    ]
+
+
+libc = ctypes.CDLL("libc.so.6")
+
+
+def _vi(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | 0x80 if n else b)
+        if not n:
+            break
+    return bytes(out)
+
+
+pb_b = lambda f, d: _vi((f << 3) | 2) + _vi(len(d)) + d
+pb_v = lambda f, v: _vi((f << 3) | 0) + _vi(v)
+pb_64 = lambda f, v: _vi((f << 3) | 1) + struct.pack("<Q", v)
+pb_32 = lambda f, v: _vi((f << 3) | 5) + struct.pack("<I", v)
+pb_f = lambda f, v: _vi((f << 3) | 5) + struct.pack("<f", v)
+
+
+def decode_pb(data):
+    i = 0
+    n = len(data)
+    out = []
+    while i < n:
+        tag = 0
+        s = 0
+        while i < n:
+            b = data[i]
+            i += 1
+            tag |= (b & 0x7F) << s
+            if not (b & 0x80):
+                break
+            s += 7
+        fn, wt = tag >> 3, tag & 7
+        if wt == 0:
+            v = 0
+            s = 0
+            while i < n:
+                b = data[i]
+                i += 1
+                v |= (b & 0x7F) << s
+                if not (b & 0x80):
+                    break
+                s += 7
+            out.append((fn, wt, v))
+        elif wt == 1:
+            if i + 8 > n:
+                break
+            out.append((fn, wt, struct.unpack_from("<Q", data, i)[0]))
+            i += 8
+        elif wt == 2:
+            ln = 0
+            s = 0
+            while i < n:
+                b = data[i]
+                i += 1
+                ln |= (b & 0x7F) << s
+                if not (b & 0x80):
+                    break
+                s += 7
+            if i + ln > n:
+                break
+            out.append((fn, wt, data[i : i + ln]))
+            i += ln
+        elif wt == 5:
+            if i + 4 > n:
+                break
+            out.append((fn, wt, struct.unpack_from("<I", data, i)[0]))
+            i += 4
+        else:
+            break
+    return out
+
+
+def read_mut_grid():
+    raw = open(FRAME_PATH, "rb").read()
+    if len(raw) < 4 + 4790:
+        return None
+    fbuf = raw[4:]
+    if fbuf[1] != 0xA3 or fbuf[3] != 0x5A:
+        return None
+    if fbuf[RAW_OFF] == 0xFF and fbuf[RAW_OFF + 1] == 0xFF:
+        return None
+    return struct.unpack_from(f">{MUT_CELLS}H", fbuf, RAW_OFF)
+
+
+def measure_touch_dip(baseline):
+    best_peak = 0
+    best_cells_200 = 0
+    best_cells_400 = 0
+    best_pos = (-1, -1)
+    for _ in range(4):
+        grid = read_mut_grid()
+        if grid is None:
+            time.sleep(0.005)
+            continue
+        peak = 0
+        c200 = 0
+        c400 = 0
+        px = py = -1
+        for i in range(MUT_CELLS):
+            d = baseline[i] - grid[i]
+            if d > 200:
+                c200 += 1
+                if d > 400:
+                    c400 += 1
+                if d > peak:
+                    peak = d
+                    py = i // 32
+                    px = i % 32
+        if peak > best_peak:
+            best_peak = peak
+            best_cells_200 = c200
+            best_cells_400 = c400
+            best_pos = (px, py)
+        time.sleep(0.006)
+    return best_peak, best_cells_200, best_cells_400, best_pos
+
+
+def lookup_slpi():
+    out = subprocess.check_output(["qrtr-lookup"], text=True, timeout=3)
+    for line in out.splitlines():
+        p = line.split()
+        if len(p) >= 5 and p[0] == str(SNS_CLIENT_SVC_ID):
+            return int(p[3]), int(p[4])
+    raise RuntimeError("SLPI Service 400 not found in qrtr-lookup")
+
+
+def main():
+    duration = float(sys.argv[1]) if len(sys.argv) > 1 else 12.0
+    print("Keep screen untouched for 0.5s to capture capacitive baseline...", flush=True)
+    time.sleep(0.5)
+    baseline = None
+    for _ in range(20):
+        baseline = read_mut_grid()
+        if baseline is not None:
+            break
+        time.sleep(0.01)
+    if baseline is None:
+        raise RuntimeError("Failed to read baseline from /proc/dbr_pen_frame")
+
+    node, port = lookup_slpi()
+    fd = libc.socket(AF_QIPCRTR, SOCK_DGRAM, 0)
+    dst = SockAddrQrtr(AF_QIPCRTR, node, port)
+    std_req = pb_b(1, pb_v(1, 20000)) + pb_b(2, pb_f(1, 400.0))
+    req = (
+        pb_b(1, pb_64(1, ACCEL_SUID[0]) + pb_64(2, ACCEL_SUID[1]))
+        + pb_32(2, 513)
+        + pb_b(3, pb_v(1, 0) + pb_v(2, 0))
+        + pb_b(4, std_req)
+    )
+    arr = struct.pack("<H", len(req)) + req
+    body = struct.pack("<BH", 1, len(arr)) + arr + struct.pack("<BHB", 0x10, 1, 1)
+    pkt = struct.pack("<BHHH", 0, 1, 0x0020, len(body)) + body
+    libc.sendto(fd, pkt, len(pkt), 0, ctypes.byref(dst), ctypes.sizeof(dst))
+
+    print(f"\n=== RECORDING FOR {duration:.0f}s ===", flush=True)
+    print("Do: (1) 2x fingertip double-taps, then (2) 2x knuckle double-taps!\n", flush=True)
+
+    buf = ctypes.create_string_buffer(65536)
+    src = SockAddrQrtr()
+    sl = ctypes.c_uint32(ctypes.sizeof(src))
+    t0 = time.monotonic()
+    prev_z = None
+    prev_x = prev_y = None
+    last_ev = 0.0
+    ev_idx = 0
+
+    try:
+        while (time.monotonic() - t0) < duration:
+            if not select.select([fd], [], [], 0.05)[0]:
+                continue
+            sl.value = ctypes.sizeof(src)
+            n = libc.recvfrom(fd, buf, 65536, 0, ctypes.byref(src), ctypes.byref(sl))
+            if n <= 7:
+                continue
+            raw = buf.raw[:n]
+            _ctrl, _txn, mid, _ml = struct.unpack_from("<BHHH", raw, 0)
+            if mid not in (0x0021, 0x0022):
+                continue
+            off = 7
+            peak_dz = 0.0
+            peak_dnorm = 0.0
+            while off + 3 <= len(raw):
+                tt, tl = struct.unpack_from("<BH", raw, off)
+                tv = raw[off + 3 : off + 3 + tl]
+                off += 3 + tl
+                if tt != 2 or len(tv) < 2:
+                    continue
+                ev_msg = tv[2 : 2 + struct.unpack_from("<H", tv, 0)[0]]
+                for fn, wt, v in decode_pb(ev_msg):
+                    if fn != 2 or wt != 2:
+                        continue
+                    eid = 0
+                    pl = b""
+                    for ef, _ewt, ev in decode_pb(v):
+                        if ef == 1:
+                            eid = ev
+                        elif ef == 3:
+                            pl = ev
+                    if eid != 1025:
+                        continue
+                    for ff, fw, fv in decode_pb(pl):
+                        if ff == 1 and fw == 2 and len(fv) >= 12:
+                            ax, ay, az = struct.unpack_from("<3f", fv, 0)
+                            if prev_z is not None:
+                                dz = abs(az - prev_z)
+                                dn = ((ax - prev_x) ** 2 + (ay - prev_y) ** 2 + dz ** 2) ** 0.5
+                                if dz > peak_dz:
+                                    peak_dz = dz
+                                if dn > peak_dnorm:
+                                    peak_dnorm = dn
+                            prev_x, prev_y, prev_z = ax, ay, az
+
+            now = time.monotonic()
+            if peak_dz >= 1.8 and (now - last_ev) >= 0.09:
+                dt_ms = (now - last_ev) * 1000.0 if ev_idx > 0 else 0.0
+                last_ev = now
+                ev_idx += 1
+                cap_peak, c200, c400, pos = measure_touch_dip(baseline)
+                print(
+                    f"#{ev_idx:02d} t={now-t0:5.2f}s (dt={dt_ms:6.0f}ms) | "
+                    f"dZ={peak_dz:6.2f} m/s^2  dNorm={peak_dnorm:6.2f} | "
+                    f"cap_peak={cap_peak:5d}  cells(>200)={c200:2d}  cells(>400)={c400:2d}  grid={pos}",
+                    flush=True,
+                )
+    finally:
+        libc.close(fd)
+    print("\n=== DONE ===")
+
+
+if __name__ == "__main__":
+    main()

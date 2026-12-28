@@ -1,0 +1,14 @@
+[Unit]
+Description=HUAWEI MatePad 11 (2023) DBR-W10 Knuckle Double-Tap Screenshot Daemon
+After=dbr-hexagonrpcd.service dbr-sensor-proxy.service
+Wants=dbr-hexagonrpcd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /usr/local/bin/dbr-knuckle-screenshot
+Restart=always
+RestartSec=3
+Nice=-2
+
+[Install]
+WantedBy=multi-user.target

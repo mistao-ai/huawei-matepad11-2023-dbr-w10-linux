@@ -556,6 +556,7 @@ class MPencilDaemon:
 
     def spi_worker(self):
         last_cnt = -1
+        last_frame_ts = time.monotonic()
         miss_frames = 0
         no_pen_slot_streak = 0
         last_rearm_ts = 0.0
@@ -588,9 +589,13 @@ class MPencilDaemon:
                         self._emit_frame_locked()
 
             if cnt == last_cnt:
+                if self.pen_in_prox and (now - last_frame_ts) >= 0.15:
+                    with self.state_lock:
+                        self._emit_leave_locked()
                 time.sleep(0.002 if self.pen_in_prox else 0.006)
                 continue
             last_cnt = cnt
+            last_frame_ts = now
 
             sub = raw[8]        # frame[4]
             tail3 = raw[4780]   # frame[4776]: 0x3c in active pen mode, 0x78 in idle 120Hz

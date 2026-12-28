@@ -1,0 +1,7 @@
+{
+  "uuid": "dbr-sysmon@dbr-w10",
+  "name": "DBR-W10 Hardware Status Monitor",
+  "description": "Top-bar live CPU, RAM, and network monitor with rich frosted-glass hardware telemetry popover for HUAWEI MatePad 11 (2023) DBR-W10.",
+  "shell-version": ["47", "48", "49", "50"],
+  "version": 1
+}

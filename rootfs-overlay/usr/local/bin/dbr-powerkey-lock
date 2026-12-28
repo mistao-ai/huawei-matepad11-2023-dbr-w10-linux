@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """
-HUAWEI MatePad 11 (2023) DBR-W10 - Glitch-Free Hardware Power Key & Backlight Daemon
-Eliminates both s2idle hangs AND SM8250 dual-DSI (nt36523) DPMS phase-slip glitches by
-powering the RT4539 LED backlight off/on directly via sysfs bl_power (4 <-> 0) without
-tearing down the dual-DSI link:
-  - Short press (< 1.2s) while backlight is ON:  Lock screen + RT4539 hardware backlight OFF
-  - Short press (< 1.2s) while backlight is OFF: Instant (<10ms) RT4539 backlight ON
-  - Long press (>= 1.2s):                        Backlight ON + open GNOME Shutdown dialog
-  - Auto-blank:                                  30s on lock screen / 600s desktop idle -> bl_power=4
+HUAWEI MatePad 11 (2023) DBR-W10 - Hardware Power Key, Backlight & Screenshot Chord Daemon
 
-Event-driven (GLib MainLoop + evdev + Gio.DBus): ~0% idle CPU.
+Features:
+  - Glitch-free RT4539 hardware backlight toggle (bl_power 4 <-> 0, no dual-DSI teardown):
+      * Short press Power (< 1.2s) while screen ON:  Lock screen + backlight OFF
+      * Short press Power (< 1.2s) while screen OFF: Instant (<10ms) backlight ON
+      * Long press Power (>= 1.2s):                  Backlight ON + GNOME Shutdown dialog
+      * Auto-blank: 30s on lock screen / 600s desktop idle -> bl_power=4
+  - Hardware Screenshot Chord (while screen ON):
+      * Short press Power + VolDown together -> triggers GNOME 50 native full-screen
+        screenshot (<Shift>Print via uinput) without locking screen or dipping volume.
+      * Single VolDown clicks/holds are forwarded transparently via uinput.
+      * PMIC 8-10s hardware forced reboot is unaffected.
+
+Event-driven (GLib MainLoop + evdev + uinput + Gio.DBus): ~0% idle CPU.
 """
 
+import fcntl
 import glob
 import os
 import signal
@@ -21,19 +27,36 @@ import time
 
 from gi.repository import Gio, GLib
 
-# Linux 64-bit (aarch64) struct input_event: tv_sec(q), tv_usec(q), type(H), code(H), value(i)
 EVENT_FMT = "<qqHHi"
 EVENT_SIZE = struct.calcsize(EVENT_FMT)  # 24 bytes
+
+EV_SYN = 0x00
+SYN_REPORT = 0x00
 EV_KEY = 0x01
+
+KEY_LEFTSHIFT = 42
+KEY_SYSRQ = 99
+KEY_VOLUMEDOWN = 114
 KEY_POWER = 116
 
-TARGET_DEVICE_NAME = "pm8941_pwrkey"
+EVIOCGRAB = 0x40044590
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+UI_DEV_SETUP = 0x405C5503
+BUS_VIRTUAL = 0x06
+
+PWRKEY_DEVICE_NAME = "pm8941_pwrkey"
+VOLDOWN_DEVICE_NAME = "pm8941_resin"
 BACKLIGHT_NAME = "rt4539-backlight"
 BL_POWER_PATH = f"/sys/class/backlight/{BACKLIGHT_NAME}/bl_power"
 FB_BLANK_UNBLANK = 0
 FB_BLANK_POWERDOWN = 4
 
 LONG_PRESS_MS = 1200
+CHORD_WINDOW_MS = 85
+SCREENSHOT_COOLDOWN_SEC = 0.8
 TOGGLE_COOLDOWN_SEC = 0.35
 LOCK_SCREEN_AUTO_OFF_SEC = int(os.environ.get("DBR_LOCK_AUTO_OFF_SEC", "30"))
 DESKTOP_IDLE_LOCK_SEC = int(os.environ.get("DBR_IDLE_LOCK_SEC", "600"))
@@ -63,11 +86,11 @@ def log(msg):
     print(f"[{ts}] dbr-powerkey-lock: {msg}", flush=True)
 
 
-def find_powerkey_event_device():
+def find_event_device(target_name):
     for name_file in sorted(glob.glob("/sys/class/input/event*/device/name")):
         try:
             name = open(name_file, "r", encoding="utf-8").read().strip()
-            if name == TARGET_DEVICE_NAME:
+            if name == target_name:
                 ev = os.path.basename(os.path.dirname(os.path.dirname(name_file)))
                 return f"/dev/input/{ev}"
         except OSError:
@@ -82,24 +105,106 @@ def read_bl_power():
         return FB_BLANK_UNBLANK
 
 
+class VirtualHotkeyDevice:
+    """Minimal uinput keyboard (no pointer caps) for <Shift>Print & VolDown forwarding."""
+
+    def __init__(self, dry_run=False):
+        self.dry_run = dry_run
+        self.fd = None
+        if dry_run:
+            return
+        try:
+            fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+            fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+            for key in (KEY_LEFTSHIFT, KEY_SYSRQ, KEY_VOLUMEDOWN):
+                fcntl.ioctl(fd, UI_SET_KEYBIT, key)
+            setup = struct.pack("<HHHH80sI", BUS_VIRTUAL, 0x12D1, 0xDB10, 1, b"DBR-W10 Hardware Hotkeys", 0)
+            fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+            fcntl.ioctl(fd, UI_DEV_CREATE)
+            self.fd = fd
+            log("Created uinput virtual hotkey device (Shift+Print & VolDown passthrough)")
+        except OSError as e:
+            log(f"WARN: failed to create uinput device: {e}")
+            self.fd = None
+
+    def emit(self, ev_type, code, value):
+        if self.dry_run or self.fd is None:
+            return
+        now = time.time()
+        sec = int(now)
+        usec = int((now - sec) * 1_000_000)
+        try:
+            os.write(self.fd, struct.pack(EVENT_FMT, sec, usec, ev_type, code, value))
+        except OSError as e:
+            log(f"WARN uinput write failed: {e}")
+
+    def emit_key(self, code, value):
+        self.emit(EV_KEY, code, value)
+        self.emit(EV_SYN, SYN_REPORT, 0)
+
+    def send_screenshot(self):
+        if self.dry_run:
+            log("[DRY-RUN] would inject <Shift>Print screenshot")
+            return
+        if self.fd is None:
+            log("WARN: uinput unavailable, cannot trigger screenshot")
+            return
+        self.emit(EV_KEY, KEY_LEFTSHIFT, 1)
+        self.emit(EV_SYN, SYN_REPORT, 0)
+        self.emit(EV_KEY, KEY_SYSRQ, 1)
+        self.emit(EV_SYN, SYN_REPORT, 0)
+
+        def release():
+            self.emit(EV_KEY, KEY_SYSRQ, 0)
+            self.emit(EV_SYN, SYN_REPORT, 0)
+            self.emit(EV_KEY, KEY_LEFTSHIFT, 0)
+            self.emit(EV_SYN, SYN_REPORT, 0)
+            return False
+
+        GLib.timeout_add(35, release)
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+            except OSError:
+                pass
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+
 class PowerKeyLockDaemon:
     def __init__(self, dry_run=False):
         self.dry_run = dry_run
         self.loop = GLib.MainLoop()
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        self.ev_fd = None
-        self.io_watch_id = 0
+        self.pwr_fd = None
+        self.vol_fd = None
+        self.vol_grabbed = False
+        self.pwr_watch_id = 0
+        self.vol_watch_id = 0
+        self.uinput = VirtualHotkeyDevice(dry_run=dry_run)
 
         self.screen_off = (read_bl_power() != FB_BLANK_UNBLANK)
         self.screensaver_active = False
         self.woke_on_lock_ts = 0.0
         self.last_action_ts = 0.0
+        self.last_screenshot_ts = 0.0
         self.reset_idletime_supported = True
-        self.inhibit_cookie = 0
 
-        self.pressed = False
+        self.pwr_pressed = False
         self.long_press_triggered = False
         self.long_press_timer_id = 0
+        self.pwr_chord_consumed = False
+
+        self.vol_pressed = False
+        self.vol_forwarded = False
+        self.vol_chord_consumed = False
+        self.vol_delay_timer_id = 0
+
         self.pending_timers = []
 
         self._subscribe_signals()
@@ -144,6 +249,16 @@ class PowerKeyLockDaemon:
             GLib.source_remove(tid)
         self.pending_timers.clear()
 
+    def _cancel_vol_delay(self):
+        if self.vol_delay_timer_id:
+            GLib.source_remove(self.vol_delay_timer_id)
+            self.vol_delay_timer_id = 0
+
+    def _cancel_long_press(self):
+        if self.long_press_timer_id:
+            GLib.source_remove(self.long_press_timer_id)
+            self.long_press_timer_id = 0
+
     def _write_bl_power(self, val):
         if self.dry_run:
             log(f"[DRY-RUN] would write {val} to {BL_POWER_PATH}")
@@ -159,7 +274,6 @@ class PowerKeyLockDaemon:
             return False
 
     def _ensure_dpms_on(self):
-        """If gsd-power ever turned DPMS off (e.g. before relog), restore PowerSaveMode=0."""
         try:
             res = self.bus.call_sync(
                 MUTTER_BUS,
@@ -322,7 +436,7 @@ class PowerKeyLockDaemon:
         self._cancel_pending_timers()
         log(f"{reason} (backlight ON) -> Lock screen + RT4539 bl_power=4 (no dual-DSI teardown)")
         self._lock_screen()
-        self._schedule(220, lambda: self._write_bl_power(FB_BLANK_POWERDOWN) if not self.pressed else None)
+        self._schedule(220, lambda: self._write_bl_power(FB_BLANK_POWERDOWN) if not self.pwr_pressed else None)
 
     def _turn_screen_on(self, reason="Short press"):
         self._cancel_pending_timers()
@@ -332,18 +446,30 @@ class PowerKeyLockDaemon:
         self.woke_on_lock_ts = time.monotonic()
         self._reset_mutter_idletime()
 
+    def _trigger_screenshot_chord(self):
+        self._cancel_long_press()
+        self._cancel_vol_delay()
+        self.pwr_chord_consumed = True
+        self.vol_chord_consumed = True
+        if self.vol_forwarded:
+            self.uinput.emit_key(KEY_VOLUMEDOWN, 0)
+            self.vol_forwarded = False
+
+        now = time.monotonic()
+        if (now - self.last_screenshot_ts) < SCREENSHOT_COOLDOWN_SEC:
+            return
+        self.last_screenshot_ts = now
+        log("Chord Power + VolDown (screen ON) -> native GNOME screenshot (<Shift>Print)")
+        self.uinput.send_screenshot()
+
     def _on_periodic_tick(self):
-        """Every 8s: prevent gsd-power from firing dual-DSI DPMS teardown while managing clean auto-blank."""
         now = time.monotonic()
         if self.screen_off:
-            # Keep gsd-power's 15s lock-screen DPMS timer from tearing down dual-DSI
             self._reset_mutter_idletime()
             return True
 
-        # Screen is ON
         if self.screensaver_active:
             idle_sec = self._get_mutter_idletime_sec()
-            # Prevent gsd-power 15s DPMS teardown; instead cleanly blank RT4539 after LOCK_SCREEN_AUTO_OFF_SEC
             if self.woke_on_lock_ts <= 0:
                 self.woke_on_lock_ts = now
             if idle_sec >= 8.0 and (now - self.woke_on_lock_ts) < LOCK_SCREEN_AUTO_OFF_SEC:
@@ -353,7 +479,6 @@ class PowerKeyLockDaemon:
                 self._write_bl_power(FB_BLANK_POWERDOWN)
                 self._reset_mutter_idletime()
         else:
-            # Desktop unlocked: auto-lock + hardware backlight off after DESKTOP_IDLE_LOCK_SEC
             if DESKTOP_IDLE_LOCK_SEC > 0 and not self._is_idle_inhibited_by_others():
                 idle_sec = self._get_mutter_idletime_sec()
                 if idle_sec >= DESKTOP_IDLE_LOCK_SEC:
@@ -362,111 +487,223 @@ class PowerKeyLockDaemon:
 
     def _on_long_press_timeout(self):
         self.long_press_timer_id = 0
-        if not self.pressed:
+        if not self.pwr_pressed or self.pwr_chord_consumed or self.vol_pressed:
             return False
         self.long_press_triggered = True
         self._cancel_pending_timers()
         log("Long press (>=1.2s) -> backlight ON + open GNOME Shutdown dialog")
         if self.screen_off or read_bl_power() != FB_BLANK_UNBLANK:
-            self._turn_screen_on(reason="Long press")
-        self._schedule(120, self._open_shutdown_dialog)
+            self._ensure_dpms_on()
+            self._write_bl_power(FB_BLANK_UNBLANK)
+            self._reset_mutter_idletime()
+        self._open_shutdown_dialog()
+        return False
+
+    def _on_vol_delay_timeout(self):
+        self.vol_delay_timer_id = 0
+        if self.vol_pressed and not self.vol_chord_consumed and not self.pwr_pressed:
+            self.vol_forwarded = True
+            self.uinput.emit_key(KEY_VOLUMEDOWN, 1)
         return False
 
     def _handle_key_power(self, value):
-        now = time.monotonic()
-        if value == 1:  # Key Down
-            self.pressed = True
+        if value == 1:
+            self.pwr_pressed = True
             self.long_press_triggered = False
-            if self.long_press_timer_id:
-                GLib.source_remove(self.long_press_timer_id)
-            self.long_press_timer_id = GLib.timeout_add(LONG_PRESS_MS, self._on_long_press_timeout)
-        elif value == 0:  # Key Up
-            was_pressed = self.pressed
-            self.pressed = False
-            if self.long_press_timer_id:
-                GLib.source_remove(self.long_press_timer_id)
-                self.long_press_timer_id = 0
-            if not was_pressed or self.long_press_triggered:
+            self.pwr_chord_consumed = False
+            self._cancel_long_press()
+
+            currently_off = (read_bl_power() != FB_BLANK_UNBLANK)
+            if self.vol_pressed and not currently_off:
+                self._trigger_screenshot_chord()
                 return
+
+            self.long_press_timer_id = GLib.timeout_add(LONG_PRESS_MS, self._on_long_press_timeout)
+
+        elif value == 0:
+            was_pressed = self.pwr_pressed
+            was_long = self.long_press_triggered
+            was_chord = self.pwr_chord_consumed
+            self.pwr_pressed = False
+            self.long_press_triggered = False
+            self.pwr_chord_consumed = False
+            self._cancel_long_press()
+
+            if not was_pressed or was_long or was_chord:
+                return
+
+            now = time.monotonic()
             if (now - self.last_action_ts) < TOGGLE_COOLDOWN_SEC:
                 return
             self.last_action_ts = now
-            cur_off = self.screen_off or (read_bl_power() != FB_BLANK_UNBLANK)
-            if cur_off:
-                self._turn_screen_on()
-            else:
-                self._turn_screen_off()
 
-    def _on_evdev_readable(self, _fd, condition):
-        if condition & (GLib.IOCondition.ERR | GLib.IOCondition.HUP | GLib.IOCondition.NVAL):
-            log("Input device closed/error; exiting for systemd restart")
+            if read_bl_power() != FB_BLANK_UNBLANK:
+                self._turn_screen_on("Short press")
+            else:
+                self._turn_screen_off("Short press")
+
+    def _handle_key_voldown(self, value):
+        if value == 1:
+            self.vol_pressed = True
+            self.vol_forwarded = False
+            self.vol_chord_consumed = False
+            self._cancel_vol_delay()
+
+            currently_off = (read_bl_power() != FB_BLANK_UNBLANK)
+            if self.pwr_pressed and not currently_off:
+                self._trigger_screenshot_chord()
+                return
+
+            if self.vol_grabbed:
+                if currently_off:
+                    self.vol_forwarded = True
+                    self.uinput.emit_key(KEY_VOLUMEDOWN, 1)
+                else:
+                    self.vol_delay_timer_id = GLib.timeout_add(CHORD_WINDOW_MS, self._on_vol_delay_timeout)
+
+        elif value == 2:
+            if self.vol_grabbed and self.vol_forwarded and not self.vol_chord_consumed:
+                self.uinput.emit_key(KEY_VOLUMEDOWN, 2)
+
+        elif value == 0:
+            was_delay_pending = (self.vol_delay_timer_id != 0)
+            self._cancel_vol_delay()
+            was_forwarded = self.vol_forwarded
+            was_chord = self.vol_chord_consumed
+            self.vol_pressed = False
+            self.vol_forwarded = False
+            self.vol_chord_consumed = False
+
+            if self.vol_grabbed and not was_chord:
+                if was_delay_pending:
+                    self.uinput.emit_key(KEY_VOLUMEDOWN, 1)
+                    self.uinput.emit_key(KEY_VOLUMEDOWN, 0)
+                elif was_forwarded:
+                    self.uinput.emit_key(KEY_VOLUMEDOWN, 0)
+
+    def _on_pwr_readable(self, _fd, cond):
+        if cond & (GLib.IOCondition.ERR | GLib.IOCondition.HUP | GLib.IOCondition.NVAL):
+            log("Power key input device closed; exiting")
             self.loop.quit()
             return False
         try:
-            data = os.read(self.ev_fd, EVENT_SIZE * 16)
+            data = os.read(self.pwr_fd, EVENT_SIZE * 16)
         except BlockingIOError:
             return True
         except OSError as e:
-            log(f"Input read error: {e}")
+            log(f"Power input read error: {e}")
             self.loop.quit()
             return False
-
         for off in range(0, len(data) - EVENT_SIZE + 1, EVENT_SIZE):
             _sec, _usec, ev_type, code, value = struct.unpack_from(EVENT_FMT, data, off)
             if ev_type == EV_KEY and code == KEY_POWER:
                 self._handle_key_power(value)
         return True
 
+    def _on_vol_readable(self, _fd, cond):
+        if cond & (GLib.IOCondition.ERR | GLib.IOCondition.HUP | GLib.IOCondition.NVAL):
+            log("WARN: VolDown input device closed; disabling chord listener")
+            self.vol_watch_id = 0
+            return False
+        try:
+            data = os.read(self.vol_fd, EVENT_SIZE * 16)
+        except BlockingIOError:
+            return True
+        except OSError as e:
+            log(f"WARN VolDown input read error: {e}")
+            return False
+        for off in range(0, len(data) - EVENT_SIZE + 1, EVENT_SIZE):
+            _sec, _usec, ev_type, code, value = struct.unpack_from(EVENT_FMT, data, off)
+            if ev_type == EV_KEY and code == KEY_VOLUMEDOWN:
+                self._handle_key_voldown(value)
+        return True
+
     def run(self):
-        dev = find_powerkey_event_device()
-        if not dev:
-            log(f"ERROR: input device '{TARGET_DEVICE_NAME}' not found")
+        pwr_dev = find_event_device(PWRKEY_DEVICE_NAME)
+        if not pwr_dev:
+            log(f"ERROR: input device {PWRKEY_DEVICE_NAME} not found")
             sys.exit(1)
 
         try:
-            self.ev_fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+            self.pwr_fd = os.open(pwr_dev, os.O_RDONLY | os.O_NONBLOCK)
         except OSError as e:
-            log(f"ERROR: cannot open {dev}: {e} (check 70-dbr-powerkey.rules / input group)")
+            log(f"ERROR: cannot open {pwr_dev}: {e}")
             sys.exit(1)
 
-        self.io_watch_id = GLib.io_add_watch(
-            self.ev_fd,
+        self.pwr_watch_id = GLib.io_add_watch(
+            self.pwr_fd,
             GLib.PRIORITY_DEFAULT,
             GLib.IOCondition.IN | GLib.IOCondition.ERR | GLib.IOCondition.HUP,
-            self._on_evdev_readable,
+            self._on_pwr_readable,
         )
+
+        vol_dev = find_event_device(VOLDOWN_DEVICE_NAME)
+        if vol_dev:
+            try:
+                self.vol_fd = os.open(vol_dev, os.O_RDONLY | os.O_NONBLOCK)
+                if self.uinput.fd is not None and not self.dry_run:
+                    try:
+                        fcntl.ioctl(self.vol_fd, EVIOCGRAB, 1)
+                        self.vol_grabbed = True
+                    except OSError as e:
+                        log(f"WARN: EVIOCGRAB on {vol_dev} failed ({e}); VolDown still works without suppression")
+                self.vol_watch_id = GLib.io_add_watch(
+                    self.vol_fd,
+                    GLib.PRIORITY_DEFAULT,
+                    GLib.IOCondition.IN | GLib.IOCondition.ERR | GLib.IOCondition.HUP,
+                    self._on_vol_readable,
+                )
+            except OSError as e:
+                log(f"WARN: cannot open {vol_dev}: {e}")
+        else:
+            log(f"WARN: {VOLDOWN_DEVICE_NAME} not found; screenshot chord disabled")
+
         tick_id = GLib.timeout_add_seconds(8, self._on_periodic_tick)
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (self.loop.quit(), False)[1])
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: (self.loop.quit(), False)[1])
 
         log(
-            f"Listening on {dev} ({TARGET_DEVICE_NAME}); "
-            f"bl_power={read_bl_power()}, lock_auto_off={LOCK_SCREEN_AUTO_OFF_SEC}s, "
-            f"desktop_idle_lock={DESKTOP_IDLE_LOCK_SEC}s, dry_run={self.dry_run}"
+            f"Listening on {pwr_dev} ({PWRKEY_DEVICE_NAME})"
+            + (f" + {vol_dev} ({VOLDOWN_DEVICE_NAME}, grab={self.vol_grabbed})" if vol_dev else "")
+            + f"; bl_power={read_bl_power()}, lock_auto_off={LOCK_SCREEN_AUTO_OFF_SEC}s, "
+            + f"desktop_idle_lock={DESKTOP_IDLE_LOCK_SEC}s, dry_run={self.dry_run}"
         )
         try:
             self.loop.run()
         finally:
             GLib.source_remove(tick_id)
             self._cancel_pending_timers()
+            self._cancel_long_press()
+            self._cancel_vol_delay()
             if self.screen_off and not self.dry_run:
                 self._write_bl_power(FB_BLANK_UNBLANK)
-            if self.long_press_timer_id:
-                GLib.source_remove(self.long_press_timer_id)
-            if self.io_watch_id:
-                GLib.source_remove(self.io_watch_id)
-            if self.ev_fd is not None:
+            if self.pwr_watch_id:
+                GLib.source_remove(self.pwr_watch_id)
+            if self.vol_watch_id:
+                GLib.source_remove(self.vol_watch_id)
+            if self.vol_fd is not None:
+                if self.vol_grabbed:
+                    try:
+                        fcntl.ioctl(self.vol_fd, EVIOCGRAB, 0)
+                    except OSError:
+                        pass
                 try:
-                    os.close(self.ev_fd)
+                    os.close(self.vol_fd)
                 except OSError:
                     pass
+            if self.pwr_fd is not None:
+                try:
+                    os.close(self.pwr_fd)
+                except OSError:
+                    pass
+            self.uinput.close()
             log("Exited cleanly")
 
 
 def main():
     if "--status" in sys.argv:
-        dev = find_powerkey_event_device()
-        print(f"powerkey_device={dev}")
+        print(f"powerkey_device={find_event_device(PWRKEY_DEVICE_NAME)}")
+        print(f"voldown_device={find_event_device(VOLDOWN_DEVICE_NAME)}")
         print(f"bl_power={read_bl_power()} ({BL_POWER_PATH})")
         return
     dry_run = "--dry-run" in sys.argv

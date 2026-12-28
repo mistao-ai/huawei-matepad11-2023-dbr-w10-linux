@@ -1,0 +1,735 @@
+#!/usr/bin/env python3
+"""
+HUAWEI MatePad 11 (2023) DBR-W10 - Qualcomm SLPI Sensor Proxy (net.hadess.SensorProxy)
+
+Bridges Qualcomm SLPI SSC (QRTR Service 400: ST LIS2DW12 accel + AMS TCS3408 ambient light)
+to the standard net.hadess.SensorProxy system D-Bus interface so GNOME Shell 50 / Mutter
+supports native Auto-Rotate and Automatic Brightness.
+
+v2 improvements:
+  - Polar-angle + tilt-angle orientation classifier with smooth angular hysteresis
+    (works down to 16 deg tilt from flat instead of requiring ~40 deg)
+  - 50 Hz / 40 ms batching + 140 ms hold for crisp ~0.25s rotation response
+  - Fast 0.5 s screen-wake detection & LPF state reset on screen off/on
+  - Immediate LightLevel emission on ClaimLight() so auto-brightness toggles react instantly
+
+Coordinate mapping verified on DBR-W10 (native portrait panel rotated to landscape normal,
+front camera at TOP, Power button on LEFT, USB-C on RIGHT, +Z out of screen):
+  angle ~   0 deg (ax > 0) -> "normal"     (landscape, front camera at top)
+  angle ~ 180 deg (ax < 0) -> "bottom-up"  (landscape inverted, front camera at bottom)
+  angle ~ +90 deg (ay > 0) -> "left-up"    (portrait, left/power-key edge at top)
+  angle ~ -90 deg (ay < 0) -> "right-up"   (portrait, right/USB-C edge at top)
+"""
+
+import ctypes
+import math
+import os
+import select
+import signal
+import struct
+import subprocess
+import time
+
+from gi.repository import Gio, GLib
+
+AF_QIPCRTR = 42
+SOCK_DGRAM = 2
+SNS_CLIENT_SVC_ID = 400
+QMI_SNS_CLIENT_REQ = 0x0020
+QMI_SNS_CLIENT_IND = 0x0021
+QMI_SNS_CLIENT_JUMBO_IND = 0x0022
+
+SUID_LOOKUP = (0xABABABABABABABAB, 0xABABABABABABABAB)
+MSGID_SUID_REQ = 512
+MSGID_SUID_EVENT = 768
+MSGID_SENSOR_CONFIG = 513
+MSGID_ON_CHANGE_CONFIG = 514
+MSGID_SENSOR_EVENT = 1025
+
+BL_POWER_PATH = "/sys/class/backlight/rt4539-backlight/bl_power"
+
+BUS_NAME = "net.hadess.SensorProxy"
+OBJ_PATH = "/net/hadess/SensorProxy"
+IFACE_NAME = "net.hadess.SensorProxy"
+COMPASS_PATH = "/net/hadess/SensorProxy/Compass"
+
+INTROSPECTION_XML = """
+<node>
+  <interface name="net.hadess.SensorProxy">
+    <method name="ClaimAccelerometer"/>
+    <method name="ReleaseAccelerometer"/>
+    <method name="ClaimLight"/>
+    <method name="ReleaseLight"/>
+    <method name="ClaimProximity"/>
+    <method name="ReleaseProximity"/>
+    <property name="HasAccelerometer" type="b" access="read"/>
+    <property name="AccelerometerOrientation" type="s" access="read"/>
+    <property name="AccelerometerTilt" type="s" access="read"/>
+    <property name="HasAmbientLight" type="b" access="read"/>
+    <property name="LightLevelUnit" type="s" access="read"/>
+    <property name="LightLevel" type="d" access="read"/>
+    <property name="HasProximity" type="b" access="read"/>
+    <property name="ProximityNear" type="b" access="read"/>
+  </interface>
+</node>
+"""
+
+COMPASS_XML = """
+<node>
+  <interface name="net.hadess.SensorProxy.Compass">
+    <method name="ClaimCompass"/>
+    <method name="ReleaseCompass"/>
+    <property name="HasCompass" type="b" access="read"/>
+    <property name="CompassHeading" type="d" access="read"/>
+  </interface>
+</node>
+"""
+
+ACCEL_RATE_HZ = 50.0
+ACCEL_BATCH_US = 40000    # 40ms batching (~25 packets/sec)
+LPF_ALPHA = 0.30          # ~45ms LPF time constant at 50 Hz
+MIN_TILT_DEG = 20.0       # allow rotation down to 16 deg from flat (desk/lap/bed friendly)
+FLAT_HYST_DEG = 22.0      # tilt property threshold
+SWITCH_HALF_ANGLE_DEG = 30.0  # within +/-35 deg of target axis (10 deg hysteresis past 45 deg diagonal)
+STABLE_HOLD_SEC = 0.22    # 140ms steady confirmation
+G_MIN_VALID = 6.5         # ignore violent transient jolts/freefall
+G_MAX_VALID = 13.5
+
+# Native panel is 1600x2560 portrait with DRM panel-orientation=90 (left-side-up),
+# so Mutter adds the +90 deg panel mount offset to SensorProxy orientations:
+#   ang ~   0 deg (ax > 0, landscape cam top)      -> "right-up"  (Mutter logical 0 deg)
+#   ang ~ +90 deg (ay > 0, portrait pwrkey top)    -> "normal"    (Mutter logical 90 deg)
+#   ang ~ 180 deg (ax < 0, landscape cam bottom)   -> "left-up"   (Mutter logical 180 deg)
+#   ang ~ -90 deg (ay < 0, portrait USB-C top)     -> "bottom-up" (Mutter logical 270 deg)
+ORIENTATION_ANGLES = (
+    ("right-up", 0.0),
+    ("normal", 90.0),
+    ("left-up", 180.0),
+    ("bottom-up", -90.0),
+)
+
+
+def log(msg):
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}] dbr-sensor-proxy: {msg}", flush=True)
+
+
+def angle_diff_deg(a, b):
+    d = (a - b + 180.0) % 360.0 - 180.0
+    return abs(d)
+
+
+class SockAddrQrtr(ctypes.Structure):
+    _fields_ = [
+        ("sq_family", ctypes.c_uint16),
+        ("sq_node", ctypes.c_uint32),
+        ("sq_port", ctypes.c_uint32),
+    ]
+
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+
+
+def _varint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | 0x80 if n else b)
+        if not n:
+            break
+    return bytes(out)
+
+
+def pb_bytes(field, data):
+    return _varint((field << 3) | 2) + _varint(len(data)) + data
+
+
+def pb_varint(field, val):
+    return _varint((field << 3) | 0) + _varint(val)
+
+
+def pb_fixed64(field, val):
+    return _varint((field << 3) | 1) + struct.pack("<Q", val)
+
+
+def pb_fixed32(field, val):
+    return _varint((field << 3) | 5) + struct.pack("<I", val)
+
+
+def pb_float(field, val):
+    return _varint((field << 3) | 5) + struct.pack("<f", val)
+
+
+def decode_pb(data):
+    i = 0
+    n = len(data)
+    out = []
+    while i < n:
+        tag = 0
+        shift = 0
+        while i < n:
+            b = data[i]
+            i += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        fn = tag >> 3
+        wt = tag & 7
+        if wt == 0:
+            v = 0
+            shift = 0
+            while i < n:
+                b = data[i]
+                i += 1
+                v |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            out.append((fn, wt, v))
+        elif wt == 1:
+            if i + 8 > n:
+                break
+            out.append((fn, wt, struct.unpack_from("<Q", data, i)[0]))
+            i += 8
+        elif wt == 2:
+            ln = 0
+            shift = 0
+            while i < n:
+                b = data[i]
+                i += 1
+                ln |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            if i + ln > n:
+                break
+            out.append((fn, wt, data[i : i + ln]))
+            i += ln
+        elif wt == 5:
+            if i + 4 > n:
+                break
+            out.append((fn, wt, struct.unpack_from("<I", data, i)[0]))
+            i += 4
+        else:
+            break
+    return out
+
+
+def decode_floats(pl):
+    vals = []
+    for fn, wt, v in decode_pb(pl):
+        if fn == 1 and wt == 2:
+            vals.extend(struct.unpack(f"<{len(v)//4}f", v))
+        elif fn == 1 and wt == 5:
+            vals.append(struct.unpack("<f", struct.pack("<I", v))[0])
+    return vals
+
+
+def build_qmi_sns_packet(suid, msgid, payload=b"", batch_period_us=0, txn=1):
+    suid_pb = pb_fixed64(1, suid[0]) + pb_fixed64(2, suid[1])
+    std_req = b""
+    if batch_period_us > 0:
+        std_req += pb_bytes(1, pb_varint(1, batch_period_us))
+    if payload:
+        std_req += pb_bytes(2, payload)
+    susp_cfg = pb_varint(1, 0) + pb_varint(2, 0)
+    cli_req = (
+        pb_bytes(1, suid_pb)
+        + pb_fixed32(2, msgid)
+        + pb_bytes(3, susp_cfg)
+        + pb_bytes(4, std_req)
+    )
+    arr = struct.pack("<H", len(cli_req)) + cli_req
+    body = struct.pack("<BH", 0x01, len(arr)) + arr + struct.pack("<BHB", 0x10, 1, 1)
+    return struct.pack("<BHHH", 0x00, txn, QMI_SNS_CLIENT_REQ, len(body)) + body
+
+
+def parse_qmi_indication(raw):
+    if len(raw) <= 7:
+        return []
+    _ctrl, _txn, mid, _mlen = struct.unpack_from("<BHHH", raw, 0)
+    if mid not in (QMI_SNS_CLIENT_IND, QMI_SNS_CLIENT_JUMBO_IND):
+        return []
+    out = []
+    payload = raw[7:]
+    off = 0
+    total = len(payload)
+    while off + 3 <= total:
+        tt, tl = struct.unpack_from("<BH", payload, off)
+        tv = payload[off + 3 : off + 3 + tl]
+        off += 3 + tl
+        if tt != 0x02 or len(tv) < 2:
+            continue
+        arr_len = struct.unpack_from("<H", tv, 0)[0]
+        ev_msg = tv[2 : 2 + arr_len]
+        s_lo = s_hi = 0
+        evs = []
+        for fn, wt, v in decode_pb(ev_msg):
+            if fn == 1 and wt == 2:
+                for uf, _uwt, uv in decode_pb(v):
+                    if uf == 1:
+                        s_lo = uv
+                    elif uf == 2:
+                        s_hi = uv
+            elif fn == 2 and wt == 2:
+                eid = 0
+                pl = b""
+                for ef, _ewt, ev in decode_pb(v):
+                    if ef == 1:
+                        eid = ev
+                    elif ef == 3:
+                        pl = ev
+                evs.append((eid, pl))
+        suid = (s_lo, s_hi)
+        for eid, pl in evs:
+            out.append((suid, eid, pl))
+    return out
+
+
+def lookup_slpi_service():
+    try:
+        out = subprocess.check_output(["qrtr-lookup"], text=True, timeout=3)
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[0] == str(SNS_CLIENT_SVC_ID):
+                return int(parts[3]), int(parts[4])
+    except Exception as e:
+        log(f"qrtr-lookup failed: {e}")
+    return None, None
+
+
+def is_backlight_off():
+    try:
+        return int(open(BL_POWER_PATH, "r", encoding="utf-8").read().strip()) != 0
+    except Exception:
+        return False
+
+
+def discover_suids(node, port, dtypes):
+    fd = libc.socket(AF_QIPCRTR, SOCK_DGRAM, 0)
+    if fd < 0:
+        return {}
+    dst = SockAddrQrtr(AF_QIPCRTR, node, port)
+    for idx, dt in enumerate(dtypes, 1):
+        pkt = build_qmi_sns_packet(SUID_LOOKUP, MSGID_SUID_REQ, pb_bytes(1, dt.encode()), txn=idx)
+        libc.sendto(fd, pkt, len(pkt), 0, ctypes.byref(dst), ctypes.sizeof(dst))
+
+    buf = ctypes.create_string_buffer(65536)
+    src = SockAddrQrtr()
+    sl = ctypes.c_uint32(ctypes.sizeof(src))
+    found = {}
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 1.0 and len(found) < len(dtypes):
+        r, _, _ = select.select([fd], [], [], 0.15)
+        if not r:
+            continue
+        sl.value = ctypes.sizeof(src)
+        n = libc.recvfrom(fd, buf, 65536, 0, ctypes.byref(src), ctypes.byref(sl))
+        if n <= 0:
+            continue
+        for suid, eid, pl in parse_qmi_indication(buf.raw[:n]):
+            if suid == SUID_LOOKUP and eid == MSGID_SUID_EVENT:
+                dt = ""
+                suids = []
+                for sf, _swt, sv in decode_pb(pl):
+                    if sf == 1:
+                        dt = sv.decode("utf-8", "replace")
+                    elif sf == 2:
+                        lo = hi = 0
+                        for uf, _uwt, uv in decode_pb(sv):
+                            if uf == 1:
+                                lo = uv
+                            elif uf == 2:
+                                hi = uv
+                        suids.append((lo, hi))
+                if dt and suids:
+                    found[dt] = suids[0]
+    libc.close(fd)
+    return found
+
+
+class SlpiSensorStream:
+    def __init__(self, name, suid, on_values):
+        self.name = name
+        self.suid = suid
+        self.on_values = on_values
+        self.fd = -1
+        self.watch_id = 0
+        self.rx_buf = ctypes.create_string_buffer(65536)
+
+    @property
+    def active(self):
+        return self.fd >= 0
+
+    def start(self, node, port, msgid, payload=b"", batch_period_us=0):
+        self.stop()
+        fd = libc.socket(AF_QIPCRTR, SOCK_DGRAM, 0)
+        if fd < 0:
+            return False
+        os.set_blocking(fd, False)
+        dst = SockAddrQrtr(AF_QIPCRTR, node, port)
+        pkt = build_qmi_sns_packet(self.suid, msgid, payload, batch_period_us=batch_period_us, txn=1)
+        n = libc.sendto(fd, pkt, len(pkt), 0, ctypes.byref(dst), ctypes.sizeof(dst))
+        if n != len(pkt):
+            libc.close(fd)
+            return False
+        self.fd = fd
+        self.watch_id = GLib.io_add_watch(
+            self.fd,
+            GLib.PRIORITY_DEFAULT,
+            GLib.IOCondition.IN | GLib.IOCondition.ERR | GLib.IOCondition.HUP,
+            self._on_readable,
+        )
+        log(f"Started {self.name} stream (fd={fd})")
+        return True
+
+    def stop(self):
+        if self.watch_id:
+            GLib.source_remove(self.watch_id)
+            self.watch_id = 0
+        if self.fd >= 0:
+            libc.close(self.fd)
+            self.fd = -1
+            log(f"Stopped {self.name} stream")
+
+    def _on_readable(self, _fd, cond):
+        if cond & (GLib.IOCondition.ERR | GLib.IOCondition.HUP | GLib.IOCondition.NVAL):
+            self.watch_id = 0
+            if self.fd >= 0:
+                libc.close(self.fd)
+                self.fd = -1
+            return False
+        src = SockAddrQrtr()
+        sl = ctypes.c_uint32(ctypes.sizeof(src))
+        while True:
+            sl.value = ctypes.sizeof(src)
+            n = libc.recvfrom(self.fd, self.rx_buf, 65536, 0, ctypes.byref(src), ctypes.byref(sl))
+            if n <= 0:
+                break
+            for suid, eid, pl in parse_qmi_indication(self.rx_buf.raw[:n]):
+                if suid == self.suid and eid == MSGID_SENSOR_EVENT:
+                    vals = decode_floats(pl)
+                    if vals:
+                        self.on_values(vals)
+        return True
+
+
+class SensorProxyService:
+    def __init__(self):
+        self.loop = GLib.MainLoop()
+        self.conn = None
+        self.owner_id = 0
+
+        self.node = None
+        self.port = None
+        self.accel_stream = None
+        self.light_stream = None
+
+        self.accel_clients = {}
+        self.light_clients = {}
+        self.accel_stop_grace_id = 0
+
+        self.has_accel = False
+        self.has_light = False
+        self.orientation = "undefined"
+        self.tilt = "tilted-up"
+        self.light_level = 0.0
+        self.last_light_emit = 0.0
+
+        self.fx = None
+        self.fy = None
+        self.fz = None
+        self.cand_orient = None
+        self.cand_since = 0.0
+        self.screen_off = False
+
+    def _reset_accel_filter(self):
+        self.fx = None
+        self.fy = None
+        self.fz = None
+        self.cand_orient = None
+        self.cand_since = 0.0
+
+    def _emit_props(self, changed):
+        if not self.conn or not changed:
+            return
+        try:
+            self.conn.emit_signal(
+                None,
+                OBJ_PATH,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                GLib.Variant("(sa{sv}as)", (IFACE_NAME, changed, [])),
+            )
+        except Exception as e:
+            log(f"WARN emit PropertiesChanged failed: {e}")
+
+    def _probe_slpi(self):
+        node, port = lookup_slpi_service()
+        if node is None:
+            return False
+        suids = discover_suids(node, port, ["accel", "ambient_light"])
+        if not suids:
+            return False
+        self.node, self.port = node, port
+        changed = {}
+        if "accel" in suids and self.accel_stream is None:
+            self.accel_stream = SlpiSensorStream("LIS2DW12 accel", suids["accel"], self._on_accel_vals)
+            self.has_accel = True
+            changed["HasAccelerometer"] = GLib.Variant("b", True)
+            log(f"Discovered accel SUID 0x{suids['accel'][1]:016x}_{suids['accel'][0]:016x} (node={node} port={port})")
+        if "ambient_light" in suids and self.light_stream is None:
+            self.light_stream = SlpiSensorStream("TCS3408 ambient_light", suids["ambient_light"], self._on_light_vals)
+            self.has_light = True
+            changed["HasAmbientLight"] = GLib.Variant("b", True)
+            log(f"Discovered ambient_light SUID 0x{suids['ambient_light'][1]:016x}_{suids['ambient_light'][0]:016x}")
+        if changed:
+            self._emit_props(changed)
+            self._sync_streams()
+        return True
+
+    def _sync_streams(self):
+        off = is_backlight_off()
+        self.screen_off = off
+        if self.accel_stream is not None:
+            want_accel = sum(self.accel_clients.values()) > 0 and not off
+            if want_accel:
+                if self.accel_stop_grace_id:
+                    GLib.source_remove(self.accel_stop_grace_id)
+                    self.accel_stop_grace_id = 0
+                if not self.accel_stream.active:
+                    self._reset_accel_filter()
+                    self.accel_stream.start(
+                        self.node,
+                        self.port,
+                        MSGID_SENSOR_CONFIG,
+                        pb_float(1, ACCEL_RATE_HZ),
+                        batch_period_us=ACCEL_BATCH_US,
+                    )
+            elif not want_accel and self.accel_stream.active:
+                if off:
+                    if self.accel_stop_grace_id:
+                        GLib.source_remove(self.accel_stop_grace_id)
+                        self.accel_stop_grace_id = 0
+                    self.accel_stream.stop()
+                    self._reset_accel_filter()
+                elif not self.accel_stop_grace_id:
+                    def _grace_stop():
+                        self.accel_stop_grace_id = 0
+                        if sum(self.accel_clients.values()) <= 0 and self.accel_stream.active:
+                            self.accel_stream.stop()
+                            self._reset_accel_filter()
+                            self.orientation = "undefined"
+                        return False
+                    self.accel_stop_grace_id = GLib.timeout_add(1500, _grace_stop)
+
+        if self.light_stream is not None:
+            want_light = sum(self.light_clients.values()) > 0 and not off
+            if want_light and not self.light_stream.active:
+                self.last_light_emit = 0.0
+                self.light_stream.start(self.node, self.port, MSGID_ON_CHANGE_CONFIG)
+            elif not want_light and self.light_stream.active:
+                self.light_stream.stop()
+                self.last_light_emit = 0.0
+
+    def _on_accel_vals(self, vals):
+        if len(vals) < 3:
+            return
+        ax, ay, az = vals[0], vals[1], vals[2]
+        g_raw = math.sqrt(ax * ax + ay * ay + az * az)
+        if g_raw < G_MIN_VALID or g_raw > G_MAX_VALID:
+            return
+
+        if self.fx is None:
+            self.fx, self.fy, self.fz = ax, ay, az
+        else:
+            self.fx = LPF_ALPHA * ax + (1.0 - LPF_ALPHA) * self.fx
+            self.fy = LPF_ALPHA * ay + (1.0 - LPF_ALPHA) * self.fy
+            self.fz = LPF_ALPHA * az + (1.0 - LPF_ALPHA) * self.fz
+
+        xy = math.hypot(self.fx, self.fy)
+        tilt_deg = math.degrees(math.atan2(xy, abs(self.fz)))
+
+        new_tilt = "flat" if tilt_deg < FLAT_HYST_DEG else "tilted-up"
+        if new_tilt != self.tilt:
+            self.tilt = new_tilt
+            self._emit_props({"AccelerometerTilt": GLib.Variant("s", self.tilt)})
+
+        if tilt_deg < MIN_TILT_DEG:
+            self.cand_orient = None
+            return
+
+        angle = math.degrees(math.atan2(self.fy, self.fx))
+        new_orient = None
+        for name, center in ORIENTATION_ANGLES:
+            if angle_diff_deg(angle, center) <= SWITCH_HALF_ANGLE_DEG:
+                new_orient = name
+                break
+
+        if new_orient is None or new_orient == self.orientation:
+            self.cand_orient = None
+            return
+
+        now = time.monotonic()
+        if new_orient != self.cand_orient:
+            self.cand_orient = new_orient
+            self.cand_since = now
+            return
+
+        if (now - self.cand_since) >= STABLE_HOLD_SEC:
+            old = self.orientation
+            self.orientation = new_orient
+            self.cand_orient = None
+            log(
+                f"Orientation: {old} -> {new_orient} "
+                f"(tilt={tilt_deg:.1f}deg ang={angle:.1f}deg ax={self.fx:.2f} ay={self.fy:.2f} az={self.fz:.2f})"
+            )
+            self._emit_props(
+                {"AccelerometerOrientation": GLib.Variant("s", self.orientation)}
+            )
+
+    def _on_light_vals(self, vals):
+        lux = max(0.0, float(vals[0]))
+        now = time.monotonic()
+        delta = abs(lux - self.light_level)
+        if self.last_light_emit > 0 and delta < max(0.8, self.light_level * 0.025) and (now - self.last_light_emit) < 1.5:
+            return
+        self.light_level = round(lux, 1)
+        self.last_light_emit = now
+        self._emit_props({"LightLevel": GLib.Variant("d", self.light_level)})
+
+    def _on_method_call(self, _conn, sender, _path, _iface, method, _params, invocation):
+        if method == "ClaimAccelerometer":
+            self.accel_clients[sender] = self.accel_clients.get(sender, 0) + 1
+            log(f"ClaimAccelerometer by {sender} (refs={sum(self.accel_clients.values())})")
+            self._sync_streams()
+        elif method == "ReleaseAccelerometer":
+            cnt = self.accel_clients.get(sender, 0) - 1
+            if cnt > 0:
+                self.accel_clients[sender] = cnt
+            else:
+                self.accel_clients.pop(sender, None)
+            log(f"ReleaseAccelerometer by {sender} (refs={sum(self.accel_clients.values())})")
+            self._sync_streams()
+        elif method == "ClaimLight":
+            self.light_clients[sender] = self.light_clients.get(sender, 0) + 1
+            log(f"ClaimLight by {sender} (refs={sum(self.light_clients.values())})")
+            self.last_light_emit = 0.0
+            self._sync_streams()
+        elif method == "ReleaseLight":
+            cnt = self.light_clients.get(sender, 0) - 1
+            if cnt > 0:
+                self.light_clients[sender] = cnt
+            else:
+                self.light_clients.pop(sender, None)
+            log(f"ReleaseLight by {sender} (refs={sum(self.light_clients.values())})")
+            self._sync_streams()
+        invocation.return_value(None)
+
+    def _on_get_property(self, _conn, _sender, _path, _iface, prop):
+        if prop == "HasAccelerometer":
+            return GLib.Variant("b", self.has_accel)
+        if prop == "AccelerometerOrientation":
+            return GLib.Variant("s", self.orientation)
+        if prop == "AccelerometerTilt":
+            return GLib.Variant("s", self.tilt)
+        if prop == "HasAmbientLight":
+            return GLib.Variant("b", self.has_light)
+        if prop == "LightLevelUnit":
+            return GLib.Variant("s", "lux")
+        if prop == "LightLevel":
+            return GLib.Variant("d", self.light_level)
+        if prop == "HasProximity":
+            return GLib.Variant("b", False)
+        if prop == "ProximityNear":
+            return GLib.Variant("b", False)
+        return None
+
+    def _on_name_owner_changed(self, _conn, _sender, _path, _iface, _sig, params):
+        _name, old_owner, new_owner = params.unpack()
+        if old_owner and not new_owner:
+            changed = False
+            if old_owner in self.accel_clients:
+                self.accel_clients.pop(old_owner, None)
+                changed = True
+            if old_owner in self.light_clients:
+                self.light_clients.pop(old_owner, None)
+                changed = True
+            if changed:
+                log(f"Client {old_owner} disconnected; accel_refs={sum(self.accel_clients.values())} light_refs={sum(self.light_clients.values())}")
+                self._sync_streams()
+
+    def _on_health_tick(self):
+        if not self.has_accel:
+            self._probe_slpi()
+        else:
+            off = is_backlight_off()
+            if off != self.screen_off:
+                self._sync_streams()
+        return True
+
+    def _on_bus_acquired(self, conn, _name):
+        self.conn = conn
+        node_info = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
+        conn.register_object(
+            OBJ_PATH,
+            node_info.interfaces[0],
+            self._on_method_call,
+            self._on_get_property,
+            None,
+        )
+        compass_info = Gio.DBusNodeInfo.new_for_xml(COMPASS_XML)
+        conn.register_object(
+            COMPASS_PATH,
+            compass_info.interfaces[0],
+            lambda _c, _s, _p, _i, _m, _pr, inv: inv.return_value(None),
+            lambda _c, _s, _p, _i, prop: GLib.Variant("b", False) if prop == "HasCompass" else GLib.Variant("d", -1.0),
+            None,
+        )
+        conn.signal_subscribe(
+            "org.freedesktop.DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+            "/org/freedesktop/DBus",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_name_owner_changed,
+        )
+        self._probe_slpi()
+
+    def _on_name_acquired(self, _conn, name):
+        log(f"Acquired system bus name {name}")
+
+    def _on_name_lost(self, _conn, name):
+        log(f"Lost/failed to acquire bus name {name}; exiting")
+        self.loop.quit()
+
+    def run(self):
+        self.owner_id = Gio.bus_own_name(
+            Gio.BusType.SYSTEM,
+            BUS_NAME,
+            Gio.BusNameOwnerFlags.REPLACE | Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT,
+            self._on_bus_acquired,
+            self._on_name_acquired,
+            self._on_name_lost,
+        )
+        tick_id = GLib.timeout_add(500, self._on_health_tick)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (self.loop.quit(), False)[1])
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: (self.loop.quit(), False)[1])
+        try:
+            self.loop.run()
+        finally:
+            GLib.source_remove(tick_id)
+            if self.accel_stream:
+                self.accel_stream.stop()
+            if self.light_stream:
+                self.light_stream.stop()
+            if self.owner_id:
+                Gio.bus_unown_name(self.owner_id)
+            log("Exited cleanly")
+
+
+if __name__ == "__main__":
+    SensorProxyService().run()

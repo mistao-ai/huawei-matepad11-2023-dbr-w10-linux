@@ -18,6 +18,8 @@
 5. **不要使用 root 直接运行 GStreamer / libcamera 测试摄像头**
    - root 会优先打开 32 MB CMA 池 `/dev/dma_heap/reserved` 导致内存分配失败；请切换到已加入 `video` 组的普通桌面用户进行测试。
 6. **保护用户隐私**：测试摄像头如生成临时图片，核验后请立即删除；严禁在代码或配置中硬编码用户设备的蓝牙 MAC / Wi-Fi 密码 / 个人路径。
+7. **严禁读取或 `hexdump` `/sys/bus/nvmem/devices/qfprom0/nvmem`！**
+   - 在 SM8250 上从偏移 `0x0` 顺序读取 `qfprom0/nvmem` 会触碰 TrustZone XPU 保护的安全熔丝内存区域，**立即触发 SoC 硬件硬重启**！查询芯片型号请只读 `/sys/devices/soc0/{soc_id,revision,machine}`。
 
 ## 2. 一键复用部署流程（对齐 `v1.0.3` 整合版）
 
@@ -52,33 +54,45 @@
    # 仅针对 Ubuntu 26.04 libcamera 0.7.0-1ubuntu2；其他版本请用 drivers/camera-fixes/libcamera-patch/ 源码编译
    sudo tar -xzf dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz -C /
 
-   # 编译安装防双 DSI DPMS 错相拦截库 libdbr-no-dpms.so
+   # 编译安装防双 DSI DPMS 错相拦截库 libdbr-no-dpms.so & 隐藏 Mutter 50 手写笔残留箭头拦截库 libdbr-stylus-cursor.so
    make -C drivers/no-dpms && sudo make -C drivers/no-dpms install
+   make -C drivers/stylus-cursor && sudo make -C drivers/stylus-cursor install
 
    # 合并 rootfs-overlay/etc 与 rootfs-overlay/usr 到根目录，确保可执行权限
    sudo cp -a rootfs-overlay/etc/. /etc/
    sudo cp -a rootfs-overlay/usr/. /usr/
    sudo chmod 755 /usr/local/bin/dbr-* /usr/local/bin/bt-pair-accessory.sh /usr/local/bin/pen-link-keepalive.py /usr/local/sbin/dbr-usb-ncm.sh
 
-   # 安装顶栏虚拟键盘扩展
+   # 安装自研 GNOME 扩展（平板交互/通知/笔光标 + 顶栏硬件监控）并统一顶栏间距
    mkdir -p ~/.local/share/gnome-shell/extensions
    cp -a rootfs-overlay/gnome-extensions/osk-button@dbr-w10 ~/.local/share/gnome-shell/extensions/
+   cp -a rootfs-overlay/gnome-extensions/dbr-sysmon@dbr-w10 ~/.local/share/gnome-shell/extensions/
    gnome-extensions enable osk-button@dbr-w10 || true
+   gnome-extensions enable dbr-sysmon@dbr-w10 || true
+   gsettings set org.gnome.shell.extensions.appindicator compact-mode-enabled false || true
 
-   # 禁用不稳定的 s2idle 深度挂起，由 dbr-powerkey-lock + RT4539 硬件 bl_power 接管安全锁屏息屏
+   # 若已安装 GJS OSK，运行汉化/68键布局/防连发泄漏补丁
+   [ -d ~/.local/share/gnome-shell/extensions/gjsosk@vishram1123.com ] && python3 scripts/patch_gjsosk.py
+
+   # 禁用不稳定的 s2idle 深度挂起，由 dbr-powerkey-lock + RT4539 硬件 bl_power 接管安全锁屏息屏与组合键截屏
    sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
    gsettings set org.gnome.settings-daemon.plugins.power power-button-action 'nothing'
    gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing'
    gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-type 'nothing'
    gsettings set org.gnome.desktop.session idle-delay 0
 
-   # 刷新规则并启用全部 6 个系统服务 + 3 个桌面用户服务
+   # 刷新规则并启用系统服务与桌面用户服务
    sudo udevadm control --reload-rules && sudo udevadm trigger
    sudo update-desktop-database /usr/share/applications
    sudo systemctl daemon-reload
    sudo systemctl enable --now \
      dbr-cpu7-stability.service dbr-mpencil.service dbr-pen-charger.service \
      dbr-unbind-lid.service dbr-usb-ncm.service pen-link-keepalive.service
+   if [ -x /usr/local/bin/dbr-hexagonrpcd ]; then
+     sudo systemctl mask iio-sensor-proxy.service
+     sudo systemctl enable --now \
+       dbr-hexagonrpcd.service dbr-sensor-proxy.service dbr-knuckle-screenshot.service
+   fi
 
    systemctl --user daemon-reload
    systemctl --user enable --now \
@@ -91,4 +105,5 @@
    - `iw dev wlp1s0 get power_save` 显示 `Power save: off`；
    - `dmesg | grep -E 'HI846|dbr_pen_probe|tfa9874'` 确认前摄、触控/手写笔与功放全部加载正常；
    - `v4l2-ctl --list-devices` 可见 `MatePad Front Camera (/dev/video20)` 与 `MatePad Rear Camera (/dev/video21)`；
-   - `systemctl --user is-active dbr-vcam-relay.service dbr-camera-tray.service dbr-powerkey-lock.service` 均为 `active`，`systemctl is-enabled suspend.target` 显示 `masked`，且 `grep libdbr-no-dpms.so /proc/$(pgrep -x gsd-power)/maps` 有命中。
+   - `systemctl --user is-active dbr-vcam-relay.service dbr-camera-tray.service dbr-powerkey-lock.service` 均为 `active`，`systemctl is-enabled suspend.target` 显示 `masked`，且 `grep libdbr-no-dpms.so /proc/$(pgrep -x gsd-power)/maps` 与 `grep libdbr-stylus-cursor.so /proc/$(pgrep -x gnome-shell)/maps` 均有命中；
+   - `gnome-extensions info dbr-sysmon@dbr-w10` 与 `gnome-extensions info osk-button@dbr-w10` 均为 `ACTIVE` 且 `journalctl -b -t gnome-shell` 无扩展错误；若启用了 SLPI 传感器，`systemctl is-active dbr-hexagonrpcd.service dbr-sensor-proxy.service dbr-knuckle-screenshot.service` 均为 `active`。

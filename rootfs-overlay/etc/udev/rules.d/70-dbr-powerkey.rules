@@ -1,4 +1,7 @@
-# Grant active desktop session user read access to hardware power key only
+# Grant active desktop session user access to hardware power key and volume-down key
 SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="pm8941_pwrkey", GROUP="input", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="pm8941_resin", GROUP="input", MODE="0660", TAG+="uaccess"
+# Grant input group access to uinput for hardware hotkey screenshot injection (Power + VolDown)
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", TAG+="uaccess"
 # Grant video group write access to RT4539 bl_power & brightness for glitch-free hardware backlight off/on
 ACTION=="add|change", SUBSYSTEM=="backlight", KERNEL=="rt4539-backlight", RUN+="/bin/chgrp video /sys/class/backlight/%k/bl_power /sys/class/backlight/%k/brightness", RUN+="/bin/chmod g+w /sys/class/backlight/%k/bl_power /sys/class/backlight/%k/brightness"

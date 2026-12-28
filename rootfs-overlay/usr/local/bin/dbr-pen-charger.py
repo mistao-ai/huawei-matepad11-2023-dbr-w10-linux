@@ -110,13 +110,17 @@ QI_HANDSHAKE_ID = b"\x88\x66"
 MAX_TEMP_C = 55
 MIN_VIN_MV = 4200
 MAX_VIN_MV = 6500
-IDLE_POLL_S = 3.5
-Q_DETECT_WAIT_S = 0.30
+IDLE_POLL_ACTIVE_S = 0.65   # Fast ~0.7s magnetic attach detection while screen is ON
+IDLE_POLL_SLEEP_S = 4.0     # Ultra-low power polling while screen is OFF
+BL_POWER_PATH = "/sys/class/backlight/rt4539-backlight/bl_power"
+Q_DETECT_WAIT_S = 0.20
 PING_TIMEOUT_S = 12.0
 LOW_IIN_MA = 35
 LOW_IIN_TIMEOUT_S = 8.0
 FULL_COOLDOWN_S = 1800.0
-STATUS_PATH = "/run/dbr-pen-charger.status"
+STATUS_DIR = "/run/dbr-pen-charger"
+STATUS_PATH = "/run/dbr-pen-charger/status"
+LEGACY_STATUS_PATH = "/run/dbr-pen-charger.status"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -164,7 +168,7 @@ class CPS8601:
             stderr=subprocess.DEVNULL,
         )
         self.powered = True
-        time.sleep(0.12)
+        time.sleep(0.08)
         self.i2c_fd = os.open(I2C_BUS, os.O_RDWR)
 
     def power_off(self):
@@ -298,13 +302,24 @@ class CPS8601:
         self.wr16_mask(REG_TX_CMD, CMD_SEND_FSK, 4, 1)
 
 
+def is_screen_on():
+    try:
+        with open(BL_POWER_PATH, "r") as f:
+            return f.read().strip() == "0"
+    except OSError:
+        return True
+
+
 def write_status(**fields):
     try:
-        tmp = STATUS_PATH + ".tmp"
-        with open(tmp, "w") as f:
-            for k, v in fields.items():
-                f.write(f"{k}={v}\n")
-        os.replace(tmp, STATUS_PATH)
+        os.makedirs(STATUS_DIR, mode=0o755, exist_ok=True)
+        payload = "".join(f"{k}={v}\n" for k, v in fields.items())
+        for target in (STATUS_PATH, LEGACY_STATUS_PATH):
+            tmp = target + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(payload)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, target)
     except OSError:
         pass
 
@@ -316,7 +331,20 @@ class PenChargerDaemon:
         self.state = "IDLE"
         self.full_until = 0.0
         self.waiting_detach = False
+        self.pen_was_detached = True
+        self.attach_seq = 0
+        self.full_seq = 0
         self.bt_mac = None
+        # Restore previous monotonic seqs across daemon restarts so UI never misses next attach
+        try:
+            with open(STATUS_PATH, "r") as f:
+                for line in f:
+                    if line.startswith("attach_seq="):
+                        self.attach_seq = max(self.attach_seq, int(line.split("=", 1)[1].strip()))
+                    elif line.startswith("full_seq="):
+                        self.full_seq = max(self.full_seq, int(line.split("=", 1)[1].strip()))
+        except Exception:
+            pass
 
     def stop(self, *_):
         self.running = False
@@ -377,10 +405,10 @@ class PenChargerDaemon:
             self.cps.wr16(REG_TX_IRQ_CLR, 0xFFFF)
             self.cps.wr16(REG_TX_IRQ_EN, 0xFFFF)
             self.cps.wr16_mask(REG_TX_CMD, CMD_LOWPOWER, 0, 1)
-            # CPS8601 sleeps I2C (ENXIO) while sampling Q-factor (~250ms);
+            # CPS8601 sleeps I2C (ENXIO) while sampling Q-factor (~160-220ms);
             # if a pen is present, it wakes I2C automatically and sets IRQ_Q_ONLINE (0x0200).
-            time.sleep(0.22)
-            t_end = time.monotonic() + 0.35
+            time.sleep(0.16)
+            t_end = time.monotonic() + 0.30
             while time.monotonic() < t_end and self.running:
                 try:
                     irq = self.cps.rd16(REG_TX_IRQ)
@@ -390,7 +418,7 @@ class PenChargerDaemon:
                         return False
                 except OSError:
                     pass
-                time.sleep(0.05)
+                time.sleep(0.025)
             return False
         except Exception as e:
             log.warning("Q-detect probe error: %s", e)
@@ -411,8 +439,34 @@ class PenChargerDaemon:
             last_log = 0.0
             rx_seen = False
             handshake_done = False
+            attach_notified = False
             low_iin_since = None
             non_tx_cnt = 0
+
+            def notify_attached(hs_flag, vin=5050, vrect=5020, iin=0, temp=25, fop=135.0, op=2):
+                nonlocal attach_notified
+                if attach_notified:
+                    return
+                attach_notified = True
+                if self.pen_was_detached:
+                    self.pen_was_detached = False
+                    self.attach_seq = max(self.attach_seq + 1, int(time.time() * 1000))
+                    log.info("M-Pencil attach confirmed -> attach_seq=%d", self.attach_seq)
+                write_status(
+                    state="CHARGING",
+                    pen_attached=1,
+                    vin_mv=vin,
+                    vrect_mv=vrect,
+                    iin_ma=iin,
+                    power_mw=round(vin * iin / 1000.0),
+                    temp_c=temp,
+                    fop_khz=f"{fop:.1f}",
+                    handshake=int(hs_flag),
+                    op_mode=op,
+                    attach_seq=self.attach_seq,
+                    full_seq=self.full_seq,
+                    updated=int(time.time()),
+                )
 
             while self.running:
                 now = time.monotonic()
@@ -421,14 +475,19 @@ class PenChargerDaemon:
                     self.cps.wr16(REG_TX_IRQ_CLR, irq)
                     if irq & (IRQ_RX_CONN | IRQ_ASK_SS | IRQ_ASK_ID | IRQ_ASK_CFG):
                         rx_seen = True
+                        if not attach_notified:
+                            notify_attached(False)
                     if irq & IRQ_ASK_PP:
                         rx_seen = True
                         pkt = self.cps.rd(REG_ASK_PKT, 6)
                         res = self.handle_ask(pkt)
                         if res == "HANDSHAKE":
                             handshake_done = True
+                            notify_attached(True)
                         elif res == "CHARGE_DONE":
                             self.waiting_detach = True
+                            self.pen_was_detached = False
+                            self.full_seq = max(self.full_seq + 1, int(time.time() * 1000))
                             self.full_until = time.monotonic() + FULL_COOLDOWN_S
                             return "CHARGE_DONE"
                     if irq & IRQ_EPT:
@@ -444,6 +503,8 @@ class PenChargerDaemon:
                         if ept_type == 0x01:
                             log.info("EPT Charge Complete -> stopping TX")
                             self.waiting_detach = True
+                            self.pen_was_detached = False
+                            self.full_seq = max(self.full_seq + 1, int(time.time() * 1000))
                             self.full_until = time.monotonic() + FULL_COOLDOWN_S
                             return "CHARGE_DONE"
                         # Any fault or RX disconnect EPT
@@ -467,9 +528,12 @@ class PenChargerDaemon:
 
                     if iin >= 60:
                         rx_seen = True
+                        if not attach_notified:
+                            notify_attached(handshake_done, vin, vrect, iin, temp, fop, op)
 
                     write_status(
                         state="CHARGING",
+                        pen_attached=1,
                         vin_mv=vin,
                         vrect_mv=vrect,
                         iin_ma=iin,
@@ -478,6 +542,8 @@ class PenChargerDaemon:
                         fop_khz=f"{fop:.1f}",
                         handshake=int(handshake_done),
                         op_mode=op,
+                        attach_seq=self.attach_seq,
+                        full_seq=self.full_seq,
                         updated=int(time.time()),
                     )
                     if now - last_log >= 30.0:
@@ -537,7 +603,7 @@ class PenChargerDaemon:
         signal.signal(signal.SIGINT, self.stop)
         signal.signal(signal.SIGTERM, self.stop)
         log.info("DBR-W10 CPS8601 Pen Wireless Charger started")
-        write_status(state="IDLE", updated=int(time.time()))
+        write_status(state="IDLE", pen_attached=0, attach_seq=self.attach_seq, full_seq=self.full_seq, updated=int(time.time()))
 
         try:
             while self.running:
@@ -547,24 +613,46 @@ class PenChargerDaemon:
                     if self.waiting_detach:
                         log.info("Pen detached after full charge, re-arming")
                         self.waiting_detach = False
-                    write_status(state="IDLE", pen_attached=0, updated=int(time.time()))
-                    self._sleep_interruptible(IDLE_POLL_S)
+                    self.pen_was_detached = True
+                    write_status(
+                        state="IDLE",
+                        pen_attached=0,
+                        attach_seq=self.attach_seq,
+                        full_seq=self.full_seq,
+                        updated=int(time.time()),
+                    )
+                    self._sleep_interruptible(
+                        IDLE_POLL_ACTIVE_S if is_screen_on() else IDLE_POLL_SLEEP_S
+                    )
                     continue
 
                 # Pen is attached!
                 if self.waiting_detach and time.monotonic() < self.full_until:
                     self.cps.power_off()
-                    write_status(state="FULL", pen_attached=1, updated=int(time.time()))
-                    self._sleep_interruptible(10.0)
+                    write_status(
+                        state="FULL",
+                        pen_attached=1,
+                        attach_seq=self.attach_seq,
+                        full_seq=self.full_seq,
+                        updated=int(time.time()),
+                    )
+                    # Poll fast (~0.8s) while screen is ON so lifting & re-attaching a 100% pen
+                    # is detected immediately instead of sleeping 10s!
+                    self._sleep_interruptible(0.8 if is_screen_on() else 10.0)
                     continue
 
                 self.waiting_detach = False
                 log.info("Q-detect: M-Pencil attached! Starting wireless charge...")
                 reason = self.run_charge_session()
                 log.info("Charge session ended: %s", reason)
+                if reason == "REMOVED":
+                    self.pen_was_detached = True
                 write_status(
                     state="FULL" if reason == "CHARGE_DONE" else "IDLE",
+                    pen_attached=1 if reason == "CHARGE_DONE" else (0 if reason == "REMOVED" else 1),
                     last_reason=reason,
+                    attach_seq=self.attach_seq,
+                    full_seq=self.full_seq,
                     updated=int(time.time()),
                 )
 
@@ -574,9 +662,11 @@ class PenChargerDaemon:
                     # Avoid repeatedly pinging if a metallic object/case triggered Q-detect
                     self._sleep_interruptible(15.0)
                 elif reason == "CHARGE_DONE":
-                    self._sleep_interruptible(10.0)
+                    self._sleep_interruptible(0.8 if is_screen_on() else 10.0)
                 else:
-                    self._sleep_interruptible(IDLE_POLL_S)
+                    self._sleep_interruptible(
+                        IDLE_POLL_ACTIVE_S if is_screen_on() else IDLE_POLL_SLEEP_S
+                    )
         finally:
             self.cps.stop_tx()
             self.cps.power_off()
