@@ -110,7 +110,10 @@
    ```bash
    ./tools/edl-mac reset --memory=ufs --loader="$PWD/firmware/dbyprog_emmc_firehose"
    ```
-   - 长按 **音量下 + 电源键**（或插着 USB 按住音量下重启）进入 Fastboot；
+   - **硬件按键实测行为（重要更正）**：
+     - **强制关机 / 重启**：同时长按 **开机键 + 音量-**；
+     - **进入底层 Fastboot 刷机模式**：**必须插着 USB 数据线**，同时按住 **开机键 + 音量-**；
+     - **未插数据线时**：即使同时按住 **开机键 + 音量-**，设备仍会走 **U-Boot** 启动流程（不会进入底层 Fastboot）。
    - 运行 `./tools/platform-tools/fastboot devices` 与 `./tools/platform-tools/fastboot getvar is-userspace`（需返回 `no`）。
 
 ---
@@ -120,7 +123,7 @@
 详细构建原理见 [`refs/dbr-w00-drivers/docs/unlock.md`](refs/dbr-w00-drivers/docs/unlock.md) 和 [`refs/dbr-w00-drivers/README.md`](refs/dbr-w00-drivers/README.md)，核心步骤如下：
 
 1. **用本机原厂 `recovery.img` 封装 U-Boot**（切勿直接照搬他人机器的 `recovery` 镜像）：
-   - 以你备份出的 `backups/<时间戳>/priority/recovery.img` 为模板，保留其 ramdisk / dtbo / dtb / AVB 尾部，仅将 kernel 段替换为 `gzip(u-boot.bin)`（U-Boot v2026.10 + StrayLoaf DBY-W09 补丁 + `noabort` 选项），并生成配套的 `recovery_vbmeta`。
+   - 以你备份出的 `backups/<时间戳>/priority/recovery.img` 为模板，保留其 ramdisk / dtbo / dtb / AVB 尾部，仅将 kernel 段替换为 `gzip(u-boot.bin)`（原版无美化 U-Boot v2026.10，已将设备树型号由 `DBY-W09` 修正为 `Huawei MatePad 11 (DBR-W10)`，并保留 `noabort` 防误触选项），并生成配套的 `recovery_vbmeta`。
 2. **Fastboot 刷入 U-Boot Recovery**：
    ```bash
    ./tools/platform-tools/fastboot flash recovery recovery-noabort.img

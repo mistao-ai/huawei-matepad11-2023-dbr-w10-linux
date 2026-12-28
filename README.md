@@ -30,7 +30,13 @@
 
 > [!WARNING]
 > **2. 切勿盲目套用 2021 款 MatePad 11 的 ABL 教程！**
-> 2023 款（`DBR-W10` / `DBR-W00`）刷入 2021 款解锁 ABL 后**无法直接启动原厂鸿蒙系统**（会卡华为 Logo，仅能进 Fastboot / 引导第三方 U-Boot）。本项目是通过 **9008 备份 → 解锁 ABL → `boot` 分区部署 U-Boot → `reserved3` 分区引导主线 Linux FIT 镜像** 的完整链路运行 Ubuntu。
+> 2023 款（`DBR-W10` / `DBR-W00`）刷入 2021 款解锁 ABL 后**无法直接启动原厂鸿蒙系统**（会卡华为 Logo，仅能进 Fastboot / 引导第三方 U-Boot）。本项目是通过 **9008 备份 → 解锁 ABL → `recovery` 分区部署 U-Boot（`misc` 置 `boot-recovery`）→ `reserved3` 分区引导主线 Linux FIT 镜像** 的完整链路运行 Ubuntu。
+
+> [!NOTE]
+> **物理按键与进入 Fastboot 实测行为（DBR-W10）**
+> - **强制关机 / 重启**：同时长按 **`开机键 + 音量-`**。
+> - **进入底层 Fastboot 刷机模式**：**插入 USB 数据线**后，同时按住 **`开机键 + 音量-`** 即可进入 ABL Fastboot。
+> - **未插数据线时**：即使同时按住 **`开机键 + 音量-`**，设备仍会进入 **U-Boot** 启动流程（不会进入底层 Fastboot）。
 
 > [!IMPORTANT]
 > **3. 处理器平台与硬件版本说明**
@@ -38,7 +44,7 @@
 
 > [!CAUTION]
 > **4. 分区红线：日常更新 Linux 内核只刷 `reserved3`，绝不要覆写 `boot`！**
-> 本方案中 `boot` 分区存放 **U-Boot**，`/dev/disk/by-partlabel/reserved3`（`sda13`，上限 24 MiB = `25,165,824` 字节）存放 Linux FIT 镜像（`.itb`）。误把 `.itb` 刷到 `boot` 会直接破坏 U-Boot 引导！
+> 本方案中 `recovery` 分区存放封装后的 **U-Boot**（原版无美化，`DBR-W10` 型号修正 + `noabort` 防误触），`/dev/disk/by-partlabel/reserved3`（`sda13`，上限 24 MiB = `25,165,824` 字节）存放 Linux FIT 镜像（`.itb`）。日常更新内核切勿覆写 `boot`、`abl` 或 `xbl`！
 
 ---
 
@@ -49,7 +55,7 @@
 | **SoC / CPU** | Qualcomm Snapdragon 870 / `SM8250` 家族 (8 核) | ✅ 正常 | 8 核全开（主线 `qcom,sm8250` 兼容层，CPU7 稳定运行 2.84 GHz），内存黑洞修复后高负载零死机 |
 | **GPU** | Adreno 650 (`freedreno`) | ✅ 正常 | DTB 已移除社区 670 MHz 超频档，稳定封顶原厂 587 MHz |
 | **显示屏幕** | 1600×2560 120Hz DSI 柔光屏 | ✅ 正常 | GNOME Wayland 流畅运行，背光调节正常 |
-| **手指触控** | `ILITEK_TDDI` (SPI) | ✅ 正常 | `dbr_pen_probe.ko` 过滤 `0xFFFF` 异常帧 + DPMS 看门狗防掉触控 |
+| **手指触控** | `ILITEK_TDDI` (SPI) | ✅ 正常 | `dbr_pen_probe.ko` (v4) 过滤 `0xFFFF` 异常帧 + 修复锁屏唤醒 AB-BA 死锁 + DPMS 看门狗防掉触控 |
 | **手写笔输入** | 华为 M-Pencil 2 代 | ✅ 正常 | 240 Hz 坐标、压感、倾角正常，横竖屏坐标精准对齐 |
 | **手写笔充电** | `CPS8601` (`i2c-3 0x41`) | ✅ 正常 | `dbr-pen-charger.py` 守护进程支持磁吸无线充电 |
 | **前置摄像头** | SK Hynix `HI846` (8MP) | ✅ 正常 | 首发适配：`gpio153` EGPIO 使能 + `CSIPHY2` 4-lane，支持最高 3200×2400 |
@@ -144,7 +150,7 @@
 ---
 
 ### 4. 华为 M-Pencil 2 代（240 Hz 压感/倾角 + 磁吸无线充）与触控修复
-- **`dbr_pen_probe.ko`**：接管 `ILITEK_TDDI` SPI 中断，增加 `0xFFFF` 异常帧过滤，彻底解决系统唤醒或手写笔靠近时手指触控永久卡死的问题。
+- **`dbr_pen_probe.ko`（v4）**：接管 `ILITEK_TDDI` SPI 中断，增加 `0xFFFF` 异常帧过滤，并引入外层 `cmd_lock` 统一锁序（`cmd_lock → mask_irq() → fix_lock`）与 `mutex_lock_interruptible` / 安全卸载流程，彻底根治锁屏唤醒或手写笔靠近时 `fix_lock` 与 `disable_irq()` 互锁导致的手指触控永久失效与系统卡死。
 - **`dbr-mpencil.py` + `80-dbr-mpencil.rules`**：以 240 Hz 实时解析笔坐标、压感与倾角并通过 `uinput` 注入；保持物理尺寸 `146×234`（`ABS_X_MAX=15999, ABS_Y_MAX=25599`）避免 Mutter 额外旋转，并内建 DPMS 屏幕唤醒自动重载触摸固件看门狗。
 - **`dbr-pen-charger.py`**：通过 `i2c-3 (0x41)` 驱动 `CPS8601` 无线充芯片，实现 M-Pencil 2 代吸附即充。
 
@@ -216,7 +222,7 @@
 4. 确认备份目录内 `SHA256SUMS.txt` 校验全部通过，并将备份妥善保存到外置硬盘与云盘。
 
 ### 二、安装 U-Boot 与 Ubuntu 26.04 ARM64
-1. 刷入解锁 ABL（请先确认已备份原厂 `abl`），通过 Fastboot 将 U-Boot 刷入 `boot` 分区。
+1. 刷入解锁 ABL（请先确认已备份原厂 `abl`），用本机原厂 `recovery.img` 封装 Release 中的原版型号修正 **`u-boot.bin`**（`Huawei MatePad 11 (DBR-W10)`，`noabort` 防误触），在**插着 USB 数据线 + 同时按住 `开机键 + 音量-`** 进入底层 Fastboot 后刷入 `recovery` 与 `recovery_vbmeta` 分区（详见 `docs/DBR-W10_刷机与备份操作手册.md`）。
 2. 将最终稳定版 FIT 镜像 `dbr-w10-fcam-memfix.itb`（SHA256：`4e00b270e66e274f658b334795af6df6fe417934ece59bcd1a950dd640ba9370`）刷入 **`reserved3`** 分区。
 3. 格式化并部署 Ubuntu 26.04 LTS ARM64 根文件系统到 `userdata` 分区，解压内核模块 `modules-6.12.0.tar.gz` 到 `/usr/lib/modules/6.12.0/`。
 

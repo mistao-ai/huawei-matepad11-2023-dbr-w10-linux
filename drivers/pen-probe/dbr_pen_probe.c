@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * DBR-W10 ILITEK TDDI Pen Probe & Touch-Stability Fix Module
+ * DBR-W10 ILITEK TDDI Pen Probe & Touch-Stability Fix Module (v4)
  *
- * Fixes three root causes of finger touch loss on Huawei MatePad 11 2023 (DBR-W10):
+ * Fixes four root causes of finger touch loss & suspend hang on
+ * Huawei MatePad 11 2023 (DBR-W10):
  *  1. In 240Hz M-Pencil mode (0xA6 0x01), alternating pen-only half-frames fill
  *     the 32x50 mutual-cap area with 0xFFFF. The built-in driver fed 0xFFFF into
  *     its baseline tracker, causing baseline[] to blow up >20000 and permanently
@@ -13,6 +14,10 @@
  *     and re-baseline cleanly with proper slot release.
  *  3. DPMS screen blank/wake can reset TDDI IRAM back to ROM mode (0x98 0x81).
  *     We detect sustained invalid/ROM frames and auto-reload IRAM firmware cleanly.
+ *  4. v4 fix: Strict lock hierarchy (cmd_lock -> mask_irq/disable_irq -> fix_lock)
+ *     to eliminate the AB-BA deadlock between pen_cmd_write()/auto_reload_fn()
+ *     calling disable_irq() while holding fix_lock and dbr_fix_irq_bottom()
+ *     blocking on fix_lock (which killed touch and wedged s2idle suspend).
  */
 
 #include <linux/module.h>
@@ -30,6 +35,7 @@
 #include <linux/mutex.h>
 #include <linux/workqueue.h>
 #include <linux/jiffies.h>
+#include <linux/atomic.h>
 
 #define DBR_FRAME_LEN		4790
 #define DBR_RAW_OFF		1573
@@ -62,7 +68,18 @@ struct dbr_comp {
 static struct proc_dir_entry *proc_cmd;
 static struct proc_dir_entry *proc_frame;
 
+/*
+ * Strict lock ordering:
+ *   cmd_lock -> mask_irq() (disable_irq / synchronize_irq) -> fix_lock
+ *
+ * dbr_fix_irq_bottom() ONLY acquires fix_lock (never cmd_lock, never disable_irq).
+ * Therefore mask_irq() called after cmd_lock and BEFORE fix_lock can never AB-BA
+ * deadlock with the threaded IRQ handler.
+ */
+static DEFINE_MUTEX(cmd_lock);
 static DEFINE_MUTEX(fix_lock);
+static atomic_t module_exiting = ATOMIC_INIT(0);
+
 static int fix_irq = -1;
 static int fix_irq_owned;
 static int fix_dev_id;
@@ -84,6 +101,22 @@ static unsigned long last_auto_reload;
 static int saved_a6_mode = -1;
 
 static struct work_struct auto_reload_work;
+
+static void mask_irq(void)
+{
+	if (fix_irq_owned)
+		disable_irq(fix_irq);
+	else
+		ilitek_platform_disable_irq();
+}
+
+static void unmask_irq(void)
+{
+	if (fix_irq_owned)
+		enable_irq(fix_irq);
+	else
+		ilitek_platform_enable_irq();
+}
 
 static void release_all_slots_locked(void)
 {
@@ -133,15 +166,19 @@ static void do_fw_reload_locked(const char *reason)
 
 static void auto_reload_fn(struct work_struct *work)
 {
-	if (!fix_irq_owned)
+	mutex_lock(&cmd_lock);
+	if (!fix_irq_owned || atomic_read(&module_exiting)) {
+		mutex_unlock(&cmd_lock);
 		return;
+	}
+	mask_irq();
 	mutex_lock(&fix_lock);
-	disable_irq(fix_irq);
 	msleep(5);
 	do_fw_reload_locked("auto-recovery");
 	msleep(5);
-	enable_irq(fix_irq);
 	mutex_unlock(&fix_lock);
+	unmask_irq();
+	mutex_unlock(&cmd_lock);
 }
 
 static void process_mut_touch_locked(const u8 *fbuf)
@@ -339,7 +376,8 @@ static irqreturn_t dbr_fix_irq_bottom(int irq, void *dev_id)
 
 	if (fix_fbuf[1] != 0xA3 || fix_fbuf[3] != 0x5A) {
 		bad_hdr_streak++;
-		if (((fix_fbuf[0] == 0x98 && fix_fbuf[1] == 0x81) ||
+		if (!atomic_read(&module_exiting) &&
+		    ((fix_fbuf[0] == 0x98 && fix_fbuf[1] == 0x81) ||
 		     (fix_fbuf[1] == 0x98 && fix_fbuf[2] == 0x81) ||
 		     bad_hdr_streak >= 40) &&
 		    time_after(jiffies, last_auto_reload + msecs_to_jiffies(3000))) {
@@ -365,22 +403,6 @@ out:
 	return IRQ_HANDLED;
 }
 
-static void mask_irq(void)
-{
-	if (fix_irq_owned)
-		disable_irq(fix_irq);
-	else
-		ilitek_platform_disable_irq();
-}
-
-static void unmask_irq(void)
-{
-	if (fix_irq_owned)
-		enable_irq(fix_irq);
-	else
-		ilitek_platform_enable_irq();
-}
-
 static ssize_t pen_cmd_write(struct file *file, const char __user *ubuf,
 			     size_t count, loff_t *ppos)
 {
@@ -395,54 +417,67 @@ static ssize_t pen_cmd_write(struct file *file, const char __user *ubuf,
 	kbuf[count] = '\0';
 
 	if (strncmp(kbuf, "test", 4) == 0) {
-		mutex_lock(&fix_lock);
+		if (mutex_lock_interruptible(&cmd_lock))
+			return -ERESTARTSYS;
 		mask_irq();
+		mutex_lock(&fix_lock);
 		msleep(5);
 		dbr_ilitek_frame_test();
 		msleep(5);
-		unmask_irq();
 		mutex_unlock(&fix_lock);
+		unmask_irq();
+		mutex_unlock(&cmd_lock);
 		return count;
 	}
 	if (strncmp(kbuf, "reset_base", 10) == 0) {
-		mutex_lock(&fix_lock);
+		if (mutex_lock_interruptible(&fix_lock))
+			return -ERESTARTSYS;
 		reset_baseline_locked();
 		mutex_unlock(&fix_lock);
 		pr_info("dbr_pen_probe: baseline reset & slots released\n");
 		return count;
 	}
 	if (strncmp(kbuf, "reload", 6) == 0) {
-		mutex_lock(&fix_lock);
+		if (mutex_lock_interruptible(&cmd_lock))
+			return -ERESTARTSYS;
 		mask_irq();
+		mutex_lock(&fix_lock);
 		msleep(5);
 		do_fw_reload_locked("proc-cmd");
 		msleep(5);
-		unmask_irq();
 		mutex_unlock(&fix_lock);
+		unmask_irq();
+		mutex_unlock(&cmd_lock);
 		return count;
 	}
 
 	n = sscanf(kbuf, "%x %x", &b0, &b1);
 	if (n == 2) {
-		mutex_lock(&fix_lock);
+		if (mutex_lock_interruptible(&cmd_lock))
+			return -ERESTARTSYS;
 		mask_irq();
+		mutex_lock(&fix_lock);
 		msleep(5);
 		ret = dbr_ilitek_send_cmd2((u8)b0, (u8)b1);
 		if (b0 == 0xa6)
 			saved_a6_mode = (int)(b1 & 0xff);
 		reset_baseline_locked();
 		msleep(5);
-		unmask_irq();
 		mutex_unlock(&fix_lock);
+		unmask_irq();
+		mutex_unlock(&cmd_lock);
 		pr_info("dbr_pen_probe: cmd2 0x%02x 0x%02x -> ret=%d\n", b0, b1, ret);
 	} else if (n == 1) {
-		mutex_lock(&fix_lock);
+		if (mutex_lock_interruptible(&cmd_lock))
+			return -ERESTARTSYS;
 		mask_irq();
+		mutex_lock(&fix_lock);
 		msleep(5);
 		ret = dbr_ilitek_send_simple_cmd((u8)b0);
 		msleep(5);
-		unmask_irq();
 		mutex_unlock(&fix_lock);
+		unmask_irq();
+		mutex_unlock(&cmd_lock);
 		pr_info("dbr_pen_probe: cmd1 0x%02x -> ret=%d\n", b0, ret);
 	} else {
 		return -EINVAL;
@@ -514,6 +549,7 @@ static int __init dbr_pen_probe_init(void)
 	struct device *spi_dev;
 	int ret;
 
+	atomic_set(&module_exiting, 0);
 	INIT_WORK(&auto_reload_work, auto_reload_fn);
 
 	fix_fbuf = kmalloc(DBR_FRAME_LEN, GFP_KERNEL);
@@ -554,7 +590,7 @@ static int __init dbr_pen_probe_init(void)
 					   "ilitek_dbr_fix", &fix_dev_id);
 		if (ret == 0) {
 			fix_irq_owned = 1;
-			pr_info("dbr_pen_probe: took over ILITEK IRQ %d (idev=%s, 0xFFFF guard active)\n",
+			pr_info("dbr_pen_probe: took over ILITEK IRQ %d (idev=%s, 0xFFFF guard + v4 lock-order fix active)\n",
 				fix_irq, fix_idev->name);
 		} else {
 			pr_err("dbr_pen_probe: failed to claim IRQ %d (ret=%d)\n",
@@ -565,22 +601,30 @@ static int __init dbr_pen_probe_init(void)
 			fix_irq, fix_idev);
 	}
 
-	pr_info("dbr_pen_probe: loaded (frame_count=%d)\n", dbr_frame_count);
+	pr_info("dbr_pen_probe: loaded v4 (frame_count=%d)\n", dbr_frame_count);
 	return 0;
 }
 
 static void __exit dbr_pen_probe_exit(void)
 {
-	cancel_work_sync(&auto_reload_work);
+	atomic_set(&module_exiting, 1);
+	smp_mb();
+
+	proc_remove(proc_cmd);
+	proc_remove(proc_frame);
+
 	if (fix_irq_owned) {
+		synchronize_irq(fix_irq);
+		cancel_work_sync(&auto_reload_work);
 		free_irq(fix_irq, &fix_dev_id);
 		fix_irq_owned = 0;
 		mutex_lock(&fix_lock);
 		release_all_slots_locked();
 		mutex_unlock(&fix_lock);
+	} else {
+		cancel_work_sync(&auto_reload_work);
 	}
-	proc_remove(proc_cmd);
-	proc_remove(proc_frame);
+
 	kfree(fix_fbuf);
 	pr_info("dbr_pen_probe: unloaded\n");
 }
@@ -588,4 +632,4 @@ static void __exit dbr_pen_probe_exit(void)
 module_init(dbr_pen_probe_init);
 module_exit(dbr_pen_probe_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("DBR-W10 ILITEK stylus probe & 0xFFFF touch-stability fix");
+MODULE_DESCRIPTION("DBR-W10 ILITEK stylus probe & touch-stability fix (v4)");
