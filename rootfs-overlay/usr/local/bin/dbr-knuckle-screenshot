@@ -231,6 +231,9 @@ class KnuckleDaemon:
         self.running = True
         self.uinput = UInputHotkey()
         self.fd = None
+        self.stream_open_ts = 0.0
+        self.last_data_ts = 0.0
+        self.stream_healthy_logged = False
         self.ref_frames = collections.deque(maxlen=4)  # (ts, grid) sampled every ~80ms
         self.last_ref_ts = 0.0
         self.prev_xyz = None
@@ -266,22 +269,28 @@ class KnuckleDaemon:
             libc.close(fd)
             return False
         self.fd = fd
+        self.stream_open_ts = time.monotonic()
+        self.last_data_ts = 0.0
+        self.stream_healthy_logged = False
         self.prev_xyz = None
         self.ref_frames.clear()
         self.pending_first = None
         log(f"Started 400Hz LIS2DW12 knuckle stream (node={node} port={port} fd={fd})")
         return True
 
-    def _close_accel_stream(self):
+    def _close_accel_stream(self, reason="screen off"):
         if self.fd is not None:
             try:
                 libc.close(self.fd)
             except Exception:
                 pass
             self.fd = None
+            self.stream_open_ts = 0.0
+            self.last_data_ts = 0.0
+            self.stream_healthy_logged = False
             self.prev_xyz = None
             self.pending_first = None
-            log("Paused knuckle stream (screen off)")
+            log(f"Closed knuckle stream ({reason})")
 
     def _pick_pre_impact_baseline(self, now):
         # Prefer a calm capacitive frame from 50..350ms before the shock
@@ -377,7 +386,7 @@ class KnuckleDaemon:
                     screen_on = is_screen_on()
 
                 if not screen_on:
-                    self._close_accel_stream()
+                    self._close_accel_stream("screen off")
                     time.sleep(0.4)
                     continue
 
@@ -385,6 +394,14 @@ class KnuckleDaemon:
                     if not self._open_accel_stream():
                         time.sleep(1.5)
                         continue
+
+                # Watchdog: reconnect if SLPI was not ready at boot or stalled after restart
+                ref_ts = self.last_data_ts if self.last_data_ts > 0.0 else self.stream_open_ts
+                if ref_ts > 0.0 and (now - ref_ts) >= 3.0:
+                    why = "no initial samples (SLPI initializing)" if self.last_data_ts == 0.0 else "accel stream stalled"
+                    self._close_accel_stream(why)
+                    time.sleep(1.5)
+                    continue
 
                 # Expire stale pending first knock cleanly
                 if self.pending_first is not None and (now - self.pending_first[0]) > DOUBLE_MAX_DT_SEC:
@@ -414,6 +431,8 @@ class KnuckleDaemon:
                 off = 7
                 peak_dz = 0.0
                 peak_dnorm = 0.0
+                got_sample = False
+                stream_err = False
                 while off + 3 <= len(raw):
                     tt, tl = struct.unpack_from("<BH", raw, off)
                     tv = raw[off + 3 : off + 3 + tl]
@@ -431,10 +450,14 @@ class KnuckleDaemon:
                                 eid = ev
                             elif ef == 3:
                                 pl = ev
+                        if eid == 128:  # SNS_STD_MSGID_SNS_STD_ERROR_EVENT
+                            stream_err = True
+                            continue
                         if eid != 1025:
                             continue
                         for ff, fw, fv in decode_pb(pl):
                             if ff == 1 and fw == 2 and len(fv) >= 12:
+                                got_sample = True
                                 ax, ay, az = struct.unpack_from("<3f", fv, 0)
                                 if self.prev_xyz is not None:
                                     px0, py0, pz0 = self.prev_xyz
@@ -445,10 +468,21 @@ class KnuckleDaemon:
                                         peak_dnorm = dn
                                 self.prev_xyz = (ax, ay, az)
 
+                if stream_err and not got_sample:
+                    self._close_accel_stream("SLPI error event, retrying")
+                    time.sleep(1.5)
+                    continue
+
+                if got_sample:
+                    self.last_data_ts = time.monotonic()
+                    if not self.stream_healthy_logged:
+                        self.stream_healthy_logged = True
+                        log("First 400Hz accel sample received (stream healthy)")
+
                 if peak_dz >= KNOCK_MIN_DZ:
                     self._handle_shock(time.monotonic(), peak_dz, peak_dnorm)
         finally:
-            self._close_accel_stream()
+            self._close_accel_stream("shutdown")
             self.uinput.close()
             log("Exited cleanly")
 
