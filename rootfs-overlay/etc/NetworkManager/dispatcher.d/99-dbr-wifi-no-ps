@@ -1,0 +1,4 @@
+#!/bin/sh
+if [ "$1" = "wlp1s0" ] && [ "$2" = "up" ]; then
+    /usr/sbin/iw dev wlp1s0 set power_save off 2>/dev/null || true
+fi

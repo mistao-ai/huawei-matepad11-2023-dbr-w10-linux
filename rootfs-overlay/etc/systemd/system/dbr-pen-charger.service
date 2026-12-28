@@ -1,0 +1,14 @@
+[Unit]
+Description=DBR-W10 CPS8601 M-Pencil Magnetic Wireless Charger
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /usr/local/bin/dbr-pen-charger.py
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target

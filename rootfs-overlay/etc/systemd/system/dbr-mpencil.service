@@ -1,0 +1,14 @@
+[Unit]
+Description=DBR-W10 Huawei M-Pencil 2nd Gen unified 240Hz stylus driver
+After=bluetooth.service dbr-cpu7-stability.service
+Wants=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/dbr-mpencil.py
+Restart=always
+RestartSec=2
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

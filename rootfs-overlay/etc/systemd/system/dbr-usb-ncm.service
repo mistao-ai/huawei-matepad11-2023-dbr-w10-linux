@@ -1,0 +1,12 @@
+[Unit]
+Description=DBR-W10 USB CDC-NCM + ACM Gadget Setup
+Before=NetworkManager.service serial-getty@ttyGS0.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dbr-usb-ncm.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

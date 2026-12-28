@@ -1,0 +1,12 @@
+[Unit]
+Description=Unbind DBR-W10 inverted/phantom hall lid-switch
+DefaultDependencies=no
+Before=systemd-logind.service upower.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c "if [ -e /sys/bus/platform/drivers/gpio-keys/lid-switch ]; then echo lid-switch > /sys/bus/platform/drivers/gpio-keys/unbind; fi"
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

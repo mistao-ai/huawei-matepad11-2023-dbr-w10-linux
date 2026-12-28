@@ -1,0 +1,46 @@
+# AGENTS.md — AI 自动化刷机与适配操作规范（DBR-W10）
+
+本文件面向帮助用户操作华为 MatePad 11 2023 柔光版（`DBR-W10`）刷入主线 Linux 6.12 + Ubuntu 26.04 的 AI 助手（Antigravity / Claude Code / Codex / Cursor 等）。执行任何命令前请严格遵守以下红线与步骤。
+
+## 1. 绝对不可违反的安全红线
+
+1. **未完成 9008 全量备份并校验 `SHA256SUMS.txt` 前，严禁向平板写入任何分区！**
+   - 必须先用 `scripts/01_edl_probe_and_backup.sh backup` 备份全部 GPT 与 LUN 分区，至少确保原厂 `abl`、`boot`、`dtbo`、`recovery`、`recovery_vbmeta`、`oeminfo`、`persist`、`modem` 已安全落盘并通过 SHA256 校验。
+2. **严禁覆盖 `boot` 分区刷入 Linux 内核！**
+   - 部署完 U-Boot 后，`boot` 分区固定存放 U-Boot；
+   - Linux FIT 内核镜像（`dbr-w10-fcam-memfix.itb`）**只能写入 `/dev/disk/by-partlabel/reserved3`（`sda13`，上限 `25,165,824` 字节 = 24 MiB）**。
+   - 写入 `reserved3` 前必须确认镜像大小 `<= 25165824` 字节且取得用户明确确认，写入后必须回读前 `$SIZE` 字节比对 SHA256 完全一致再重启。
+3. **禁止随意移除 `dts/fcam-memfix.dts` 中的内存保留区修改！**
+   - 必须保持删除尾部重复 `/memory` 节点，并保留 `0x80600000`、`0x80894000`、`0x85e00000`、`0x8681e000` 4 处 `no-map` 保留区与 4 KB 对齐的 `0xb0400000`。否则 `0xbbb00000..0xc0000000`（69 MB XPU 固件黑洞）会被重新暴露给 `Zone DMA`，导致随机单核硬死锁。
+4. **不要使用 root 直接运行 GStreamer / libcamera 测试摄像头**
+   - root 会优先打开 32 MB CMA 池 `/dev/dma_heap/reserved` 导致内存分配失败；请切换到普通桌面用户（已加入 `video` 组，使用 `99-dbr-dma-heap.rules` 放开的 `/dev/dma_heap/system`）进行测试。
+5. **保护用户隐私**：测试摄像头如生成临时图片，核验后请立即删除。
+
+## 2. 一键复用部署流程（跳过历史排坑）
+
+在用户已准备 9008 工程线、自行获取适配的 Firehose/解锁 ABL 并完成 9008 备份的前提下：
+
+1. **下载本仓库 GitHub Releases 产物**：
+   - `dbr-w10-fcam-memfix.itb`（主线 6.12.0 最终稳定版 FIT 镜像，已含 OTG + 前摄 HI846 + 内存黑洞修复 + GPU 587 MHz 封顶）
+   - `u-boot.bin`
+   - `modules-6.12.0.tar.gz`
+   - `dbr-w10-extra-modules-6.12.0.tar.gz`（4 个预编译 `.ko`：`dbr_pen_probe.ko`、`hi846.ko`、`fp5510.ko`、`snd-soc-dbr-tfa9874.ko`）
+   - 先用 `SHA256SUMS.txt` 全部校验通过。
+2. **底层引导与系统安装**：
+   - 按 `docs/DBR-W10_刷机与备份操作手册.md` 通过 9008 刷入解锁 ABL → Fastboot 将 `u-boot.bin` 刷入 `boot` → 将 `dbr-w10-fcam-memfix.itb` 刷入 `reserved3` → 在 `userdata` 部署 Ubuntu 26.04 ARM64 rootfs。
+3. **部署内核模块与硬件适配覆盖层**：
+   - 解压 `modules-6.12.0.tar.gz` 到平板 `/usr/lib/modules/6.12.0/`；
+   - 解压 `dbr-w10-extra-modules-6.12.0.tar.gz` 到平板 `/usr/lib/modules/6.12.0/extra/`，执行 `depmod -a 6.12.0`；
+   - 将 `rootfs-overlay/etc/` 与 `rootfs-overlay/usr/` 合并到平板根目录，确保 `/usr/local/bin/*.py` 与 `*.sh` 有执行权限；
+   - 将 `rootfs-overlay/gnome-extensions/osk-button@dbr-w10` 复制到桌面用户的 `~/.local/share/gnome-shell/extensions/` 并启用；
+   - 刷新 udev 与 systemd：
+     ```bash
+     udevadm control --reload-rules && udevadm trigger
+     systemctl daemon-reload
+     systemctl enable --now dbr-cpu7-stability.service dbr-mpencil.service dbr-pen-charger.service
+     ```
+4. **验收检查清单**：
+   - `cat /proc/device-tree/model` 显示 `HUAWEI MatePad 11 (2023) DBR-W10`；
+   - `iw dev wlp1s0 get power_save` 显示 `Power save: off`；
+   - `dmesg | grep -E 'HI846|dbr_pen_probe|tfa9874'` 确认前摄、触控/手写笔与功放全部加载正常；
+   - 提醒用户在 GNOME 电源设置中关闭自动休眠（Suspend），仅保留熄屏锁屏。

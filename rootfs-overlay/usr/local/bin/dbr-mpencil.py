@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+"""
+DBR-W10 Huawei M-Pencil 2nd Gen (CD54L) unified stylus daemon.
+
+Combines:
+- 240 Hz ILITEK_TDDI raw pen AFE frames from /proc/dbr_pen_frame
+  (sub-pixel log-Gaussian Tip X/Y + Ring Tilt X/Y, 12x32 + 8x50 = 784 words)
+- M-Pencil 2nd Gen BLE HID over BlueZ D-Bus (char0018: 0x55 4096-level
+  pressure, 0x02 barrel double-tap KEY_F20; char003a: 0xfe42 keepalive)
+Into a single Linux uinput direct-input graphics tablet ("DBR-W10 M-Pencil 2").
+"""
+
+import fcntl
+import math
+import os
+import signal
+import struct
+import sys
+import threading
+import time
+import dbus
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+PEN_MAC_PATH = "/org/bluez/hci0/dev_14_51_20_B3_2D_3C"
+CHAR_HID_REPORT = PEN_MAC_PATH + "/service0017/char0018"
+CHAR_KEEPALIVE = PEN_MAC_PATH + "/service0037/char003a"
+
+PROC_CMD = "/proc/dbr_pen_cmd"
+PROC_FRAME = "/proc/dbr_pen_frame"
+
+# Native portrait screen space (1600x2560) x10 sub-pixel
+# (GNOME Mutter rotates both ILITEK_TDDI and uinput ID_INPUT_TABLET by DSI-1's 90° CCW orientation)
+ABS_X_MAX = 15999
+ABS_Y_MAX = 25599
+ABS_RES = 109          # ~109 units/mm (146.8mm x 234.9mm active area)
+PRESSURE_MAX = 4095
+TILT_MAX = 60          # degrees
+TILT_RES = 57          # units/rad (~1 unit/degree)
+
+# Signal amplitude thresholds (noise floor ~3..8, touch peak ~400..990)
+ENTER_AMP = 40
+LEAVE_AMP = 22
+LEAVE_MISS_FRAMES = 3
+
+# Pressure & tap timings
+TOUCH_MIN_PRESSURE = 1
+PRESSURE_TIMEOUT_SEC = 0.16
+TAP_COALESCE_SEC = 0.15
+
+# Linux uinput / evdev constants (aarch64)
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+UI_DEV_SETUP = 0x405C5503
+UI_ABS_SETUP = 0x401C5504
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_SET_ABSBIT = 0x40045567
+UI_SET_PROPBIT = 0x4004556E
+
+BUS_BLUETOOTH = 0x05
+HUAWEI_VID = 0x12D1
+PEN_PID = 0x10A5
+
+EV_SYN = 0x00
+EV_KEY = 0x01
+EV_ABS = 0x03
+
+SYN_REPORT = 0x00
+BTN_TOOL_PEN = 0x140
+BTN_TOOL_RUBBER = 0x141
+BTN_TOUCH = 0x14A
+
+ABS_X = 0x00
+ABS_Y = 0x01
+ABS_PRESSURE = 0x18
+ABS_TILT_X = 0x1A
+ABS_TILT_Y = 0x1B
+
+INPUT_PROP_DIRECT = 0x01
+
+
+def log(msg):
+    print("dbr-mpencil: %s" % msg, file=sys.stderr, flush=True)
+
+
+class OneEuroFilter:
+    def __init__(self, min_cutoff=8.0, beta=0.006, d_cutoff=1.0):
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self.d_cutoff = d_cutoff
+        self.x_prev = None
+        self.dx_prev = 0.0
+        self.t_prev = None
+
+    def reset(self):
+        self.x_prev = None
+        self.dx_prev = 0.0
+        self.t_prev = None
+
+    @staticmethod
+    def _alpha(cutoff, dt):
+        tau = 1.0 / (2.0 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def __call__(self, x, t):
+        if self.x_prev is None:
+            self.x_prev = x
+            self.t_prev = t
+            self.dx_prev = 0.0
+            return x
+        dt = max(1e-4, min(0.1, t - self.t_prev))
+        self.t_prev = t
+        dx = (x - self.x_prev) / dt
+        a_d = self._alpha(self.d_cutoff, dt)
+        dx_hat = a_d * dx + (1.0 - a_d) * self.dx_prev
+        self.dx_prev = dx_hat
+        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
+        a = self._alpha(cutoff, dt)
+        x_hat = a * x + (1.0 - a) * self.x_prev
+        self.x_prev = x_hat
+        return x_hat
+
+
+class UInputStylus:
+    def __init__(self, name=b"DBR-W10 M-Pencil 2"):
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_TOOL_PEN)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_TOOL_RUBBER)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_TOUCH)
+
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_ABS)
+        for code in (ABS_X, ABS_Y, ABS_PRESSURE, ABS_TILT_X, ABS_TILT_Y):
+            fcntl.ioctl(self.fd, UI_SET_ABSBIT, code)
+
+        fcntl.ioctl(self.fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT)
+
+        self._abs_setup(ABS_X, 0, ABS_X_MAX, 0, 0, ABS_RES)
+        self._abs_setup(ABS_Y, 0, ABS_Y_MAX, 0, 0, ABS_RES)
+        self._abs_setup(ABS_PRESSURE, 0, PRESSURE_MAX, 0, 0, 0)
+        self._abs_setup(ABS_TILT_X, -TILT_MAX, TILT_MAX, 0, 0, TILT_RES)
+        self._abs_setup(ABS_TILT_Y, -TILT_MAX, TILT_MAX, 0, 0, TILT_RES)
+
+        setup = struct.pack(
+            "<HHHH80sI",
+            BUS_BLUETOOTH,
+            HUAWEI_VID,
+            PEN_PID,
+            0x0001,
+            name[:79],
+            0,
+        )
+        fcntl.ioctl(self.fd, UI_DEV_SETUP, setup)
+        fcntl.ioctl(self.fd, UI_DEV_CREATE)
+        self._buf = bytearray()
+
+    def _abs_setup(self, code, mn, mx, fuzz, flat, res):
+        # struct uinput_abs_setup { u16 code; u16 pad; struct input_absinfo { s32 val,min,max,fuzz,flat,res } }
+        pkt = struct.pack("<HHiiiiii", code, 0, 0, mn, mx, fuzz, flat, res)
+        fcntl.ioctl(self.fd, UI_ABS_SETUP, pkt)
+
+    def emit(self, ev_type, code, value):
+        self._buf.extend(struct.pack("<qqHHi", 0, 0, ev_type, code, int(value)))
+
+    def flush(self):
+        if self._buf:
+            self._buf.extend(struct.pack("<qqHHi", 0, 0, EV_SYN, SYN_REPORT, 0))
+            os.write(self.fd, self._buf)
+            self._buf.clear()
+
+    def close(self):
+        try:
+            fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+        except OSError:
+            pass
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+def send_ilitek_cmd(cmd_str):
+    try:
+        with open(PROC_CMD, "w") as f:
+            f.write(cmd_str + "\n")
+        log("sent ILITEK cmd: %s" % cmd_str)
+        return True
+    except OSError as e:
+        log("ILITEK cmd '%s' failed: %s" % (cmd_str, e))
+        return False
+
+
+def fit_peak_log3(arr):
+    n = len(arr)
+    mxi = 0
+    mxv = arr[0]
+    for i in range(1, n):
+        v = arr[i]
+        if v > mxv:
+            mxv = v
+            mxi = i
+
+    # Fast robust baseline from far-away channels (sample every 2nd channel)
+    far = [arr[i] for i in range(0, n, 2) if abs(i - mxi) > 4]
+    if far:
+        far.sort()
+        base = far[len(far) >> 1]
+    else:
+        base = 0
+
+    c = mxv - base
+    if c <= 0:
+        return float(mxi), 0
+
+    if 0 < mxi < n - 1:
+        l = arr[mxi - 1] - base
+        r = arr[mxi + 1] - base
+        if l >= 1 and r >= 1:
+            ll = math.log(l)
+            lc = math.log(c)
+            lr = math.log(r)
+            den = ll - 2.0 * lc + lr
+            if den < -1e-6:
+                d = 0.5 * (ll - lr) / den
+                if d < -0.5:
+                    d = -0.5
+                elif d > 0.5:
+                    d = 0.5
+                return mxi + d, c
+
+    # Edge fallback: 3-point weighted centroid
+    lo = mxi - 1 if mxi > 0 else 0
+    hi = mxi + 1 if mxi + 1 < n else n - 1
+    sw = 0.0
+    sx = 0.0
+    for i in range(lo, hi + 1):
+        w = arr[i] - base
+        if w > 0:
+            sw += w
+            sx += w * i
+    return (sx / sw if sw > 0.0 else float(mxi)), c
+
+
+def decode_pen_frame(seg_bytes):
+    seg = struct.unpack(">784H", seg_bytes)
+
+    # Tip X: 6 spatial bands x 32 channels (0..191) -> max across bands per channel
+    tip_x = [0] * 32
+    for c in range(32):
+        v = seg[c]
+        v1 = seg[32 + c]
+        if v1 > v: v = v1
+        v2 = seg[64 + c]
+        if v2 > v: v = v2
+        v3 = seg[96 + c]
+        if v3 > v: v = v3
+        v4 = seg[128 + c]
+        if v4 > v: v = v4
+        v5 = seg[160 + c]
+        if v5 > v: v = v5
+        tip_x[c] = v
+
+    # Tip Y: 4 spatial bands x 50 channels (384..583) -> max across bands per channel
+    tip_y = [0] * 50
+    for r in range(50):
+        v = seg[384 + r]
+        v1 = seg[434 + r]
+        if v1 > v: v = v1
+        v2 = seg[484 + r]
+        if v2 > v: v = v2
+        v3 = seg[534 + r]
+        if v3 > v: v = v3
+        tip_y[r] = v
+
+    px, ax = fit_peak_log3(tip_x)
+    py, ay = fit_peak_log3(tip_y)
+
+    # Quick early exit if tip signal too weak
+    if ax < LEAVE_AMP or ay < LEAVE_AMP:
+        return px, py, ax, ay, 0, 0
+
+    # Ring X (192..383) and Ring Y (584..783) for tilt estimation
+    ring_x = [0] * 32
+    for c in range(32):
+        v = seg[192 + c]
+        v1 = seg[224 + c]
+        if v1 > v: v = v1
+        v2 = seg[256 + c]
+        if v2 > v: v = v2
+        v3 = seg[288 + c]
+        if v3 > v: v = v3
+        v4 = seg[320 + c]
+        if v4 > v: v = v4
+        v5 = seg[352 + c]
+        if v5 > v: v = v5
+        ring_x[c] = v
+
+    ring_y = [0] * 50
+    for r in range(50):
+        v = seg[584 + r]
+        v1 = seg[634 + r]
+        if v1 > v: v = v1
+        v2 = seg[684 + r]
+        if v2 > v: v = v2
+        v3 = seg[734 + r]
+        if v3 > v: v = v3
+        ring_y[r] = v
+
+    rx, arx = fit_peak_log3(ring_x)
+    ry, ary = fit_peak_log3(ring_y)
+
+    tilt_x = 0
+    tilt_y = 0
+    if arx >= 30 and ary >= 30:
+        # Ring is ~1.6 channels above tip at horizontal tilt
+        tilt_x = int(max(-TILT_MAX, min(TILT_MAX, (rx - px) / 1.6 * 60.0)))
+        tilt_y = int(max(-TILT_MAX, min(TILT_MAX, (ry - py) / 1.6 * 60.0)))
+
+    return px, py, ax, ay, tilt_x, tilt_y
+
+
+class MPencilDaemon:
+    def __init__(self):
+        self.stop_evt = threading.Event()
+        self.state_lock = threading.Lock()
+        self.stylus = UInputStylus()
+
+        self.bt_connected = False
+        self.pen_in_prox = False
+        self.active_tool = BTN_TOOL_PEN
+        self.eraser_mode = False
+
+        self.x = 0
+        self.y = 0
+        self.tilt_x = 0
+        self.tilt_y = 0
+        self.pressure = 0
+        self.touching = False
+        self.last_pressure_ts = 0.0
+        self.last_tap_ts = 0.0
+
+        self.fx = OneEuroFilter(min_cutoff=10.0, beta=0.008, d_cutoff=1.0)
+        self.fy = OneEuroFilter(min_cutoff=10.0, beta=0.008, d_cutoff=1.0)
+        self.ftx = OneEuroFilter(min_cutoff=4.0, beta=0.01, d_cutoff=1.0)
+        self.fty = OneEuroFilter(min_cutoff=4.0, beta=0.01, d_cutoff=1.0)
+
+    def _emit_leave_locked(self):
+        if not self.pen_in_prox:
+            return
+        self.stylus.emit(EV_KEY, BTN_TOUCH, 0)
+        self.stylus.emit(EV_ABS, ABS_PRESSURE, 0)
+        self.stylus.emit(EV_KEY, self.active_tool, 0)
+        self.stylus.flush()
+        self.pen_in_prox = False
+        self.touching = False
+        self.pressure = 0
+        self.fx.reset()
+        self.fy.reset()
+        self.ftx.reset()
+        self.fty.reset()
+
+    def _emit_frame_locked(self):
+        if not self.pen_in_prox:
+            return
+        want_tool = BTN_TOOL_RUBBER if self.eraser_mode else BTN_TOOL_PEN
+        if want_tool != self.active_tool:
+            # Clean tool switch for libinput / Wayland tablet protocol
+            self.stylus.emit(EV_KEY, BTN_TOUCH, 0)
+            self.stylus.emit(EV_ABS, ABS_PRESSURE, 0)
+            self.stylus.emit(EV_KEY, self.active_tool, 0)
+            self.stylus.flush()
+            self.active_tool = want_tool
+
+        self.stylus.emit(EV_KEY, self.active_tool, 1)
+        self.stylus.emit(EV_ABS, ABS_X, self.x)
+        self.stylus.emit(EV_ABS, ABS_Y, self.y)
+        self.stylus.emit(EV_ABS, ABS_PRESSURE, self.pressure)
+        self.stylus.emit(EV_ABS, ABS_TILT_X, self.tilt_x)
+        self.stylus.emit(EV_ABS, ABS_TILT_Y, self.tilt_y)
+        self.stylus.emit(EV_KEY, BTN_TOUCH, 1 if self.touching else 0)
+        self.stylus.flush()
+
+    def on_ble_hid(self, val):
+        now = time.monotonic()
+        if len(val) >= 17 and val[0] == 0x55:
+            # 4 signed 16-bit pressure samples at offsets 3,5,7,9; use newest sample [3]
+            p = struct.unpack_from("<4h", val, 3)[3]
+            if p < 0:
+                p = 0
+            elif p > PRESSURE_MAX:
+                p = PRESSURE_MAX
+            touching = p >= TOUCH_MIN_PRESSURE
+            with self.state_lock:
+                self.last_pressure_ts = now
+                changed = (p != self.pressure) or (touching != self.touching)
+                self.pressure = p
+                self.touching = touching
+                if changed and self.pen_in_prox:
+                    self._emit_frame_locked()
+        elif len(val) >= 4 and val[0] == 0x02 and val[3] == 0x6F:
+            # Barrel double-tap sends KEY_F20 (0x6f) twice within ~15ms
+            with self.state_lock:
+                if now - self.last_tap_ts >= TAP_COALESCE_SEC:
+                    self.last_tap_ts = now
+                    self.eraser_mode = not self.eraser_mode
+                    log("double-tap -> mode=%s" % ("ERASER" if self.eraser_mode else "PEN"))
+                    if self.pen_in_prox:
+                        self._emit_frame_locked()
+
+    def ble_worker(self):
+        DBusGMainLoop(set_as_default=True)
+        bus = dbus.SystemBus()
+        subscribed = set()
+
+        def try_subscribe():
+            nonlocal subscribed
+            try:
+                dev = bus.get_object("org.bluez", PEN_MAC_PATH)
+                props = dbus.Interface(dev, "org.freedesktop.DBus.Properties")
+                conn = bool(props.Get("org.bluez.Device1", "Connected"))
+                resolved = bool(props.Get("org.bluez.Device1", "ServicesResolved"))
+            except dbus.DBusException:
+                conn = False
+                resolved = False
+
+            was_conn = self.bt_connected
+            self.bt_connected = conn
+            if conn and not was_conn:
+                log("M-Pencil connected")
+                send_ilitek_cmd("a6 01")
+            elif not conn and was_conn:
+                log("M-Pencil disconnected")
+                subscribed.clear()
+                with self.state_lock:
+                    self._emit_leave_locked()
+                send_ilitek_cmd("a6 00")
+
+            if conn and resolved:
+                for p in (CHAR_HID_REPORT, CHAR_KEEPALIVE):
+                    if p in subscribed:
+                        continue
+                    try:
+                        obj = bus.get_object("org.bluez", p)
+                        cp = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
+                        if not bool(cp.Get("org.bluez.GattCharacteristic1", "Notifying")):
+                            dbus.Interface(obj, "org.bluez.GattCharacteristic1").StartNotify()
+                        subscribed.add(p)
+                        log("BLE notify active: %s" % p.rsplit("/", 1)[-1])
+                    except dbus.DBusException as e:
+                        log("BLE notify retry %s: %s" % (p.rsplit("/", 1)[-1], e))
+            return not self.stop_evt.is_set()
+
+        def on_props(iface, changed, inv, path=None):
+            if path == CHAR_HID_REPORT and "Value" in changed:
+                self.on_ble_hid(bytes(int(b) for b in changed["Value"]))
+            elif path == PEN_MAC_PATH and ("Connected" in changed or "ServicesResolved" in changed):
+                try_subscribe()
+
+        bus.add_signal_receiver(
+            on_props,
+            dbus_interface="org.freedesktop.DBus.Properties",
+            signal_name="PropertiesChanged",
+            path_keyword="path",
+        )
+
+        try_subscribe()
+        loop = GLib.MainLoop()
+        GLib.timeout_add(1500, try_subscribe)
+        GLib.timeout_add(400, lambda: (loop.quit(), False)[1] if self.stop_evt.is_set() else True)
+        loop.run()
+
+    def spi_worker(self):
+        last_cnt = -1
+        miss_frames = 0
+        no_pen_slot_streak = 0
+        last_rearm_ts = 0.0
+
+        while not self.stop_evt.is_set():
+            if not self.bt_connected:
+                time.sleep(0.1)
+                continue
+
+            try:
+                with open(PROC_FRAME, "rb") as f:
+                    raw = f.read()
+            except OSError:
+                time.sleep(0.05)
+                continue
+
+            if len(raw) < 4794:
+                time.sleep(0.005)
+                continue
+
+            cnt = struct.unpack_from("<I", raw, 0)[0]
+            now = time.monotonic()
+
+            # Check BLE pressure timeout even if no new SPI frame
+            with self.state_lock:
+                if self.pen_in_prox and self.touching and self.last_pressure_ts > 0:
+                    if now - self.last_pressure_ts > PRESSURE_TIMEOUT_SEC:
+                        self.pressure = 0
+                        self.touching = False
+                        self._emit_frame_locked()
+
+            if cnt == last_cnt:
+                time.sleep(0.002 if self.pen_in_prox else 0.006)
+                continue
+            last_cnt = cnt
+
+            sub = raw[8]        # frame[4]
+            tail3 = raw[4780]   # frame[4776]: 0x3c in active pen mode, 0x78 in idle 120Hz
+
+            # Auto re-arm 0xA6 0x01 if ILITEK reverted to normal 0x0A mode (e.g. post-sleep)
+            if sub in (0x0B, 0x0C) or tail3 == 0x3C:
+                no_pen_slot_streak = 0
+            else:
+                no_pen_slot_streak += 1
+                if no_pen_slot_streak >= 60 and (now - last_rearm_ts > 4.0):
+                    last_rearm_ts = now
+                    no_pen_slot_streak = 0
+                    send_ilitek_cmd("a6 01")
+
+            if sub == 0x0A or tail3 != 0x3C:
+                miss_frames += 1
+                if self.pen_in_prox and miss_frames >= LEAVE_MISS_FRAMES:
+                    with self.state_lock:
+                        self._emit_leave_locked()
+                continue
+
+            px, py, ax, ay, tx, ty = decode_pen_frame(raw[9:1577])
+            thresh = LEAVE_AMP if self.pen_in_prox else ENTER_AMP
+            if ax < thresh or ay < thresh:
+                miss_frames += 1
+                if self.pen_in_prox and miss_frames >= LEAVE_MISS_FRAMES:
+                    with self.state_lock:
+                        self._emit_leave_locked()
+                continue
+
+            miss_frames = 0
+            # Emit native portrait electrode coordinates matching ILITEK_TDDI:
+            # px in 0..31 -> ABS_X (0..15999), py in 0..49 -> ABS_Y (0..25599).
+            # GNOME Mutter applies DSI-1's 90 deg CCW rotation:
+            #   screen_X = emitted_Y (Left=0 -> Right=max)
+            #   screen_Y = 1 - emitted_X (Top=0 when px=31 -> Bottom=max when px=0)
+            # With ABS_X_MAX=15999, ABS_Y_MAX=25599, WIDTH_MM=146, HEIGHT_MM=234,
+            # GNOME Mutter applies identity (screen_X = u, screen_Y = v) with keep-aspect=false.
+            # Sensor bottom-left=(px=0,py=0), bottom-right=(px=0,py=49), top-left=(px=31,py=0):
+            raw_x = ((py + 0.5) / 50.0) * ABS_X_MAX
+            raw_y = ((31.5 - px) / 32.0) * ABS_Y_MAX
+            fx = self.fx(raw_x, now)
+            fy = self.fy(raw_y, now)
+            ftx = self.ftx(float(ty), now)
+            fty = self.fty(float(-tx), now)
+
+            ix = max(0, min(ABS_X_MAX, int(round(fx))))
+            iy = max(0, min(ABS_Y_MAX, int(round(fy))))
+            itx = max(-TILT_MAX, min(TILT_MAX, int(round(ftx))))
+            ity = max(-TILT_MAX, min(TILT_MAX, int(round(fty))))
+
+            with self.state_lock:
+                self.x = ix
+                self.y = iy
+                self.tilt_x = itx
+                self.tilt_y = ity
+                if not self.pen_in_prox:
+                    self.pen_in_prox = True
+                    self.active_tool = BTN_TOOL_RUBBER if self.eraser_mode else BTN_TOOL_PEN
+                self._emit_frame_locked()
+
+    def touch_watchdog_worker(self):
+        """Auto-reload ILITEK IRAM firmware if DPMS screen blank/wake resets TDDI."""
+        dpms_path = "/sys/class/drm/card0-DSI-1/dpms"
+        last_cnt = -1
+        frozen_since = None
+        last_reload_ts = 0.0
+        was_off = False
+
+        while not self.stop_evt.is_set():
+            time.sleep(0.4)
+            try:
+                with open(dpms_path, "r") as f:
+                    dpms = f.read().strip()
+            except OSError:
+                dpms = "On"
+
+            if dpms != "On":
+                was_off = True
+                frozen_since = None
+                continue
+
+            try:
+                with open(PROC_FRAME, "rb") as f:
+                    b = f.read(4)
+                if len(b) < 4:
+                    continue
+                cnt = struct.unpack_from("<I", b, 0)[0]
+            except OSError:
+                continue
+
+            now = time.monotonic()
+            if was_off:
+                was_off = False
+                last_cnt = cnt
+                frozen_since = now
+                continue
+
+            if cnt != last_cnt:
+                last_cnt = cnt
+                frozen_since = None
+            else:
+                if frozen_since is None:
+                    frozen_since = now
+                elif (now - frozen_since) >= 1.2 and (now - last_reload_ts) >= 5.0:
+                    last_reload_ts = now
+                    frozen_since = None
+                    log("screen ON but ILITEK frozen (cnt=%d), auto-reloading FW" % cnt)
+                    send_ilitek_cmd("reload")
+                    if self.bt_connected:
+                        time.sleep(0.15)
+                        send_ilitek_cmd("a6 01")
+
+    def run(self):
+        bt_t = threading.Thread(target=self.ble_worker, daemon=True)
+        bt_t.start()
+        wd_t = threading.Thread(target=self.touch_watchdog_worker, daemon=True)
+        wd_t.start()
+        log("daemon started (uinput: DBR-W10 M-Pencil 2)")
+        try:
+            self.spi_worker()
+        finally:
+            self.stop_evt.set()
+            with self.state_lock:
+                self._emit_leave_locked()
+            self.stylus.close()
+            log("daemon stopped")
+
+
+def main():
+    d = MPencilDaemon()
+
+    def _sig(_s, _f):
+        d.stop_evt.set()
+
+    signal.signal(signal.SIGINT, _sig)
+    signal.signal(signal.SIGTERM, _sig)
+    d.run()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,7 @@
+{
+  "uuid": "osk-button@dbr-w10",
+  "name": "Top Bar Virtual Keyboard Button",
+  "description": "Adds a one-tap virtual keyboard toggle button to the GNOME top bar while preserving automatic OSK pop-up.",
+  "shell-version": ["50", "49", "48", "47", "46", "45"],
+  "version": 1
+}

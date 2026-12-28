@@ -1,0 +1,42 @@
+/dts-v1/;
+/ {
+	description = "DBR-W10 6.12.0 + OTG + Front Cam HI846 + Fixed Memory/XPU Map";
+	#address-cells = <2>;
+	images {
+		kernel {
+			description = "DBR-W00 audio20 fp5510 autofocus kernel (6.12.0)";
+			data = /incbin/("kernel.gz");
+			type = "kernel";
+			arch = "arm64";
+			os = "linux";
+			compression = "gzip";
+			load = <0x0 0x91000000>;
+			entry = <0x0 0x91000000>;
+		};
+		fdt {
+			description = "DBR-W10 OTG + HI846 Front Camera + Fixed Memory/XPU Map DTB";
+			data = /incbin/("fcam-memfix.dtb");
+			type = "flat_dt";
+			arch = "arm64";
+			compression = "none";
+			load = <0x0 0x96000000>;
+		};
+		ramdisk {
+			description = "rescue initramfs";
+			data = /incbin/("ramdisk.cpio.gz");
+			type = "ramdisk";
+			arch = "arm64";
+			os = "linux";
+			compression = "none";
+			load = <0x0 0xa0000000>;
+		};
+	};
+	configurations {
+		default = "conf";
+		conf {
+			kernel = "kernel";
+			fdt = "fdt";
+			ramdisk = "ramdisk";
+		};
+	};
+};

@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep Huawei M-Pencil BLE link alive via 0xfe42 notify
+After=bluetooth.service
+
+[Service]
+ExecStart=/usr/local/bin/pen-link-keepalive.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
