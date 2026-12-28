@@ -1,0 +1,46 @@
+--- a/drivers/media/platform/qcom/camss/camss-video.c
++++ b/drivers/media/platform/qcom/camss/camss-video.c
+@@ -232,7 +232,9 @@
+ 	struct media_entity *entity;
+ 	struct media_pad *pad;
+ 	struct v4l2_subdev *subdev;
+-	int ret;
++	struct v4l2_subdev *started[8];
++	int nstarted = 0;
++	int i, ret;
+ 
+ 	ret = video_device_pipeline_alloc_start(vdev);
+ 	if (ret < 0) {
+@@ -260,11 +262,20 @@
+ 		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
+ 		if (ret < 0 && ret != -ENOIOCTLCMD)
+ 			goto error;
++
++		if (ret == 0 && nstarted < ARRAY_SIZE(started))
++			started[nstarted++] = subdev;
+ 	}
+ 
+ 	return 0;
+ 
+ error:
++	/* Unwind already-started subdevs in VFE->CSID->CSIPHY order so
++	 * s_stream_enabled and regulators are never leaked on sensor error.
++	 */
++	for (i = 0; i < nstarted; i++)
++		v4l2_subdev_call(started[i], video, s_stream, 0);
++
+ 	video_device_pipeline_stop(vdev);
+ 
+ flush_buffers:
+@@ -297,10 +308,8 @@
+ 
+ 		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
+ 
+-		if (ret) {
++		if (ret && ret != -ENOIOCTLCMD)
+ 			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
+-			return;
+-		}
+ 	}
+ 
+ 	video_device_pipeline_stop(vdev);

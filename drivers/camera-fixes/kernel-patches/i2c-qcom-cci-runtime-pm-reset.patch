@@ -1,0 +1,47 @@
+--- a/drivers/i2c/busses/i2c-qcom-cci.c
++++ b/drivers/i2c/busses/i2c-qcom-cci.c
+@@ -67,7 +67,7 @@
+ #define CCI_IRQ_STATUS_0_I2C_M0_ERROR		0x18000ee6
+ #define CCI_IRQ_STATUS_0_I2C_M1_ERROR		0x60ee6000
+ 
+-#define CCI_TIMEOUT	(msecs_to_jiffies(100))
++#define CCI_TIMEOUT	(msecs_to_jiffies(250))
+ #define NUM_MASTERS	2
+ #define NUM_QUEUES	2
+ 
+@@ -433,6 +433,9 @@
+ 	if (ret < 0)
+ 		goto err;
+ 
++	int retries = 1;
++
++retry:
+ 	for (i = 0; i < num; i++) {
+ 		if (msgs[i].flags & I2C_M_RD)
+ 			ret = cci_i2c_read(cci, cci_master->master,
+@@ -443,6 +446,9 @@
+ 					    msgs[i].addr, msgs[i].buf,
+ 					    msgs[i].len);
+ 
++		if (ret == -ETIMEDOUT && retries-- > 0)
++			goto retry;
++
+ 		if (ret < 0)
+ 			break;
+ 	}
+@@ -494,6 +500,15 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * On SM8250, CCI clocks/GDSC power collapse across runtime PM can leave
++	 * the queue FSM stuck until a full controller reset is issued. Unmask
++	 * IRQs via cci_init(), issue cci_reset(), then re-apply timing/masks.
++	 */
++	cci_init(cci);
++	ret = cci_reset(cci);
++	if (ret)
++		dev_warn(dev, "CCI runtime-resume reset failed: %d\n", ret);
+ 	cci_init(cci);
+ 	return 0;
+ }

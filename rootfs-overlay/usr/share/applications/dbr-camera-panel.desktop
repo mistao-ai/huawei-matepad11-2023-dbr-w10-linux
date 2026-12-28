@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Camera Helper
+Name[zh_CN]=相机助手
+GenericName=Camera Focus & Lens Switcher
+GenericName[zh_CN]=相机调焦与镜头切换
+Comment=Rear camera manual focus (fp5510) and front/rear webcam switcher for WeChat, QQ, Feishu, and Tencent Meeting
+Comment[zh_CN]=后置摄像头手动调焦与微信/QQ/飞书/腾讯会议前后镜头热切换
+Exec=/usr/local/bin/dbr-camera-panel
+Icon=camera-photo
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=camera;focus;wechat;webcam;相机;对焦;调焦;微信;摄像头;
+StartupNotify=true
+StartupWMClass=org.matepad.CameraPanel

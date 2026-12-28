@@ -25,23 +25,30 @@
    - `dbr-w10-fcam-memfix.itb`（主线 6.12.0 最终稳定版 FIT 镜像，已含 OTG + 前摄 HI846 + 内存黑洞修复 + GPU 587 MHz 封顶）
    - `u-boot.bin`（原版无美化 U-Boot v2026.10，已修正设备型号为 `Huawei MatePad 11 (DBR-W10)`，`noabort` 防误触）
    - `modules-6.12.0.tar.gz`
-   - `dbr-w10-extra-modules-6.12.0.tar.gz`（4 个预编译 `.ko`：`dbr_pen_probe.ko` v4 死锁修复版、`hi846.ko`、`fp5510.ko`、`snd-soc-dbr-tfa9874.ko`）
+   - `dbr-w10-extra-modules-6.12.0.tar.gz`（基础额外 `.ko`：`dbr_pen_probe.ko` v4 死锁修复版、`fp5510.ko`、`snd-soc-dbr-tfa9874.ko` 等）
+   - `dbr-w10-camera-modules-6.12.0.tar.gz`（v1.0.2 相机修复 `.ko`：`hi846.ko`、`s5k3l6.ko`、`v4l2loopback.ko`、`qcom-camss.ko`、`i2c-qcom-cci.ko`）
+   - `dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz`（v1.0.2 已签名 `libcamera.so.0.7.0` + `ipa_soft_simple.so` + 双摄 5 色温 `hi846.yaml` / `s5k3l6.yaml`）
    - 先用 `SHA256SUMS.txt` 全部校验通过。
 2. **底层引导与系统安装**：
    - 按 `docs/DBR-W10_刷机与备份操作手册.md` 通过 9008 刷入解锁 ABL → 用本机原厂 `recovery.img` 封装 `u-boot.bin` 后通过 Fastboot 刷入 `recovery` 与 `recovery_vbmeta` → 将 `dbr-w10-fcam-memfix.itb` 刷入 `reserved3` → 在 `userdata` 部署 Ubuntu 26.04 ARM64 rootfs。
 3. **部署内核模块与硬件适配覆盖层**：
    - 解压 `modules-6.12.0.tar.gz` 到平板 `/usr/lib/modules/6.12.0/`；
-   - 解压 `dbr-w10-extra-modules-6.12.0.tar.gz` 到平板 `/usr/lib/modules/6.12.0/extra/`，执行 `depmod -a 6.12.0`；
-   - 将 `rootfs-overlay/etc/` 与 `rootfs-overlay/usr/` 合并到平板根目录，确保 `/usr/local/bin/*.py` 与 `*.sh` 有执行权限；
+   - 解压 `dbr-w10-extra-modules-6.12.0.tar.gz` 到 `/usr/lib/modules/6.12.0/extra/`，解压 `dbr-w10-camera-modules-6.12.0.tar.gz` 到 `/usr/lib/modules/6.12.0/`，执行 `depmod -a 6.12.0`；
+   - 解压 `dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz` 到平板根目录 `/`（仅针对 Ubuntu 26.04 `libcamera 0.7.0-1ubuntu2`；其他版本请用 `drivers/camera-fixes/libcamera-patch/fix-softisp-blc-and-init.patch` 源码编译）；
+   - 将 `rootfs-overlay/etc/` 与 `rootfs-overlay/usr/` 合并到平板根目录，确保 `/usr/local/bin/*` 有执行权限；
    - 将 `rootfs-overlay/gnome-extensions/osk-button@dbr-w10` 复制到桌面用户的 `~/.local/share/gnome-shell/extensions/` 并启用；
-   - 刷新 udev 与 systemd：
+   - 刷新 udev、系统服务与桌面用户相机服务：
      ```bash
-     udevadm control --reload-rules && udevadm trigger
-     systemctl daemon-reload
-     systemctl enable --now dbr-cpu7-stability.service dbr-mpencil.service dbr-pen-charger.service
+     sudo udevadm control --reload-rules && sudo udevadm trigger
+     sudo systemctl daemon-reload
+     sudo systemctl enable --now dbr-cpu7-stability.service dbr-mpencil.service dbr-pen-charger.service
+     # 桌面用户下：
+     systemctl --user daemon-reload
+     systemctl --user enable --now dbr-vcam-relay.service dbr-camera-tray.service
      ```
 4. **验收检查清单**：
    - `cat /proc/device-tree/model` 显示 `HUAWEI MatePad 11 (2023) DBR-W10`；
    - `iw dev wlp1s0 get power_save` 显示 `Power save: off`；
    - `dmesg | grep -E 'HI846|dbr_pen_probe|tfa9874'` 确认前摄、触控/手写笔与功放全部加载正常；
+   - `v4l2-ctl --list-devices` 可见 `MatePad Front Camera (/dev/video20)` 与 `MatePad Rear Camera (/dev/video21)`，且 `systemctl --user is-active dbr-vcam-relay.service dbr-camera-tray.service` 均为 `active`；
    - 提醒用户在 GNOME 电源设置中关闭自动休眠（Suspend），仅保留熄屏锁屏。

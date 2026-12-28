@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""
+HUAWEI MatePad 11 (2023) DBR-W10 - On-Demand PipeWire -> v4l2loopback Relay
+Exposes standard single-planar YUYV 1280x720@30fps webcams for WeChat, QQ,
+Feishu, Tencent Meeting, Chrome, OBS, etc.:
+  - /dev/video20 ("MatePad Front Camera"): defaults to FRONT (hi846), hot-swappable to REAR mid-call
+  - /dev/video21 ("MatePad Rear Camera"):  REAR (s5k3l6)
+
+Zero idle CPU / zero camera power when no app is streaming (event-driven via
+v4l2loopback 0.15.x V4L2_EVENT_PRI_CLIENT_USAGE on VIDIOC_STREAMON/STREAMOFF).
+"""
+
+import fcntl
+import json
+import os
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+import gi
+
+gi.require_version("Gst", "1.0")
+from gi.repository import Gst
+
+Gst.init(None)
+
+WIDTH = 1280
+HEIGHT = 720
+FPS = 30
+BYTES_PER_LINE = WIDTH * 2
+FRAME_SIZE = WIDTH * HEIGHT * 2  # YUYV = 2 bytes/pixel = 1,843,200
+
+# Verified aarch64 Linux 6.12.0 <linux/videodev2.h> constants
+V4L2_BUF_TYPE_VIDEO_OUTPUT = 2
+V4L2_FIELD_NONE = 1
+V4L2_PIX_FMT_YUYV = 0x56595559
+V4L2_COLORSPACE_SRGB = 8
+VIDIOC_S_FMT = 0xC0D05605
+VIDIOC_S_PARM = 0xC0CC5616
+VIDIOC_SUBSCRIBE_EVENT = 0x4020565A
+VIDIOC_DQEVENT = 0x80885659
+V4L2_EVENT_PRI_CLIENT_USAGE = 0x10E00001
+V4L2_EVENT_SUB_FL_SEND_INITIAL = 1
+
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+OVERRIDE_PATH = os.path.join(RUNTIME_DIR, "dbr-vcam-video20-source")
+STATUS_PATH = os.path.join(RUNTIME_DIR, "dbr-vcam-status.json")
+
+DEV_FRONT = "/dev/video20"
+DEV_REAR = "/dev/video21"
+
+# Neutral dark YUYV standby frame (Y=16, U=128, V=128)
+BLACK_YUYV = b"\x10\x80" * (WIDTH * HEIGHT)
+
+
+def log(msg):
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}] dbr-vcam-relay: {msg}", flush=True)
+
+
+def setup_v4l2_output(dev_path):
+    """Open v4l2loopback device as OUTPUT writer, negotiate 1280x720 YUYV@30fps,
+    write 1 initial standby frame (enables exclusive_caps CAPTURE), and subscribe
+    to V4L2_EVENT_PRI_CLIENT_USAGE."""
+    fd = os.open(dev_path, os.O_RDWR)
+
+    # struct v4l2_format (208 bytes on aarch64; fmt.pix starts at offset 8)
+    fmt = bytearray(208)
+    struct.pack_into("<I", fmt, 0, V4L2_BUF_TYPE_VIDEO_OUTPUT)
+    # struct v4l2_pix_format at offset 8:
+    # width, height, pixelformat, field, bytesperline, sizeimage, colorspace
+    struct.pack_into(
+        "<IIIIIII",
+        fmt,
+        8,
+        WIDTH,
+        HEIGHT,
+        V4L2_PIX_FMT_YUYV,
+        V4L2_FIELD_NONE,
+        BYTES_PER_LINE,
+        FRAME_SIZE,
+        V4L2_COLORSPACE_SRGB,
+    )
+    fcntl.ioctl(fd, VIDIOC_S_FMT, fmt)
+
+    # struct v4l2_streamparm (204 bytes; parm.output.timeperframe at offset 12)
+    parm = bytearray(204)
+    struct.pack_into("<I", parm, 0, V4L2_BUF_TYPE_VIDEO_OUTPUT)
+    struct.pack_into("<II", parm, 12, 1, FPS)
+    try:
+        fcntl.ioctl(fd, VIDIOC_S_PARM, parm)
+    except OSError as e:
+        log(f"WARN {dev_path} VIDIOC_S_PARM: {e}")
+
+    # Write 1 initial frame -> activates OUTPUT stream token so exclusive_caps=1
+    # immediately exposes V4L2_CAP_VIDEO_CAPTURE + 1280x720 YUYV to all apps
+    written = os.write(fd, BLACK_YUYV)
+    if written != FRAME_SIZE:
+        log(f"WARN {dev_path} initial write returned {written}")
+
+    # Subscribe to client usage events (fires on capture STREAMON/STREAMOFF/close)
+    sub = struct.pack("<III5I", V4L2_EVENT_PRI_CLIENT_USAGE, 0, V4L2_EVENT_SUB_FL_SEND_INITIAL, 0, 0, 0, 0, 0)
+    fcntl.ioctl(fd, VIDIOC_SUBSCRIBE_EVENT, sub)
+    log(f"Initialized {dev_path} ({WIDTH}x{HEIGHT} YUYV@{FPS}fps, fd={fd})")
+    return fd
+
+
+def discover_pipewire_cameras():
+    """Return {'front': node_name, 'rear': node_name} from PipeWire."""
+    nodes = {}
+    try:
+        out = subprocess.check_output(["pw-cli", "list-objects", "Node"], text=True, timeout=3)
+        for line in out.splitlines():
+            m = re.search(r'node\.name\s*=\s*"([^"]+)"', line)
+            if m and "libcamera" in m.group(1):
+                name = m.group(1)
+                if "camera_21" in name or "hi846" in name:
+                    nodes["front"] = name
+                elif "camera_2d" in name or "s5k3l6" in name:
+                    nodes["rear"] = name
+    except Exception as e:
+        log(f"WARN pw-cli discovery failed: {e}")
+    # Fallback to known DBR-W10 SM8250 CCI paths
+    nodes.setdefault("front", "libcamera_input._base_soc_0_cci_ac50000_i2c-bus_0_camera_21")
+    nodes.setdefault("rear", "libcamera_input._base_soc_0_cci_ac4f000_i2c-bus_0_camera_2d")
+    return nodes
+
+
+def read_video20_source():
+    try:
+        val = open(OVERRIDE_PATH, "r", encoding="utf-8").read().strip().lower()
+        if val in ("front", "rear"):
+            return val
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
+    return "front"
+
+
+class VirtualCamRelay:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.running = True
+        self.fds = {}
+        self.clients = {DEV_FRONT: 0, DEV_REAR: 0}
+        self.active_dev = None
+        self.active_lens = None  # "front" or "rear"
+        self.pipeline = None
+        self.video20_source = read_video20_source()
+        self.frame_count = 0
+        self.last_fps = 0.0
+        self._fps_t0 = 0.0
+        self._fps_n0 = 0
+        self._resync_event = threading.Event()
+
+    def write_status(self):
+        st = {
+            "active_dev": self.active_dev,
+            "active_lens": self.active_lens,
+            "video20_source": self.video20_source,
+            "clients": dict(self.clients),
+            "streaming": self.pipeline is not None,
+            "fps": round(self.last_fps, 1),
+            "updated_at": time.time(),
+        }
+        tmp = STATUS_PATH + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(st, f)
+            os.replace(tmp, STATUS_PATH)
+        except Exception:
+            pass
+
+    def _stop_pipeline_locked(self):
+        if self.pipeline is not None:
+            dev_to_clear = self.active_dev
+            log(f"Stopping PipeWire relay ({self.active_lens} -> {self.active_dev})")
+            try:
+                self.pipeline.set_state(Gst.State.NULL)
+            except Exception as e:
+                log(f"WARN stopping pipeline: {e}")
+            self.pipeline = None
+            self.active_dev = None
+            self.active_lens = None
+            self.last_fps = 0.0
+            # Clear stale frame from loopback ring buffer for privacy/clean next start
+            if dev_to_clear and dev_to_clear in self.fds:
+                try:
+                    os.write(self.fds[dev_to_clear], BLACK_YUYV)
+                except OSError:
+                    pass
+            # Brief settle for qcom-camss / CCI before another camera starts
+            time.sleep(0.25)
+
+    def _start_pipeline_locked(self, dev_path, lens):
+        nodes = discover_pipewire_cameras()
+        target = nodes[lens]
+        out_fd = self.fds[dev_path]
+
+        desc = (
+            f"pipewiresrc target-object={target} do-timestamp=true ! "
+            f"video/x-raw,format=BGRx,width={WIDTH},height={HEIGHT} ! "
+            f"videoflip video-direction=auto ! "
+            f"videoconvert n-threads=2 ! "
+            f"video/x-raw,format=YUY2,width={WIDTH},height={HEIGHT} ! "
+            f"appsink name=sink emit-signals=true drop=true max-buffers=2 sync=false"
+        )
+        log(f"Starting PipeWire relay: {lens} ({target}) -> {dev_path}")
+        pipe = Gst.parse_launch(desc)
+        sink = pipe.get_by_name("sink")
+
+        self.frame_count = 0
+        self._fps_t0 = time.monotonic()
+        self._fps_n0 = 0
+
+        def on_new_sample(appsink):
+            sample = appsink.emit("pull-sample")
+            if sample is None:
+                return Gst.FlowReturn.OK
+            buf = sample.get_buffer()
+            ok, info = buf.map(Gst.MapFlags.READ)
+            if ok:
+                try:
+                    if len(info.data) == FRAME_SIZE:
+                        os.write(out_fd, info.data)
+                        self.frame_count += 1
+                        now = time.monotonic()
+                        dt = now - self._fps_t0
+                        if dt >= 1.5:
+                            self.last_fps = (self.frame_count - self._fps_n0) / dt
+                            self._fps_t0 = now
+                            self._fps_n0 = self.frame_count
+                except OSError:
+                    pass
+                finally:
+                    buf.unmap(info)
+            return Gst.FlowReturn.OK
+
+        sink.connect("new-sample", on_new_sample)
+        ret = pipe.set_state(Gst.State.PLAYING)
+        if ret == Gst.StateChangeReturn.FAILURE:
+            log(f"ERROR failed to start GStreamer pipeline for {lens}")
+            pipe.set_state(Gst.State.NULL)
+            return False
+
+        self.pipeline = pipe
+        self.active_dev = dev_path
+        self.active_lens = lens
+        return True
+
+    def reconcile(self):
+        with self.lock:
+            self.video20_source = read_video20_source()
+            # Decide desired (dev_path, lens)
+            desired_dev = None
+            desired_lens = None
+            if self.clients.get(DEV_FRONT, 0) > 0:
+                desired_dev = DEV_FRONT
+                desired_lens = self.video20_source
+            elif self.clients.get(DEV_REAR, 0) > 0:
+                desired_dev = DEV_REAR
+                desired_lens = "rear"
+
+            if desired_dev is None:
+                if self.pipeline is not None:
+                    self._stop_pipeline_locked()
+            else:
+                if self.active_dev != desired_dev or self.active_lens != desired_lens or self.pipeline is None:
+                    if self.pipeline is not None:
+                        self._stop_pipeline_locked()
+                    self._start_pipeline_locked(desired_dev, desired_lens)
+
+            self.write_status()
+
+    def _bus_watch_loop(self):
+        """Watch active GStreamer bus for errors/EOS and auto-recover if needed."""
+        while self.running:
+            time.sleep(0.3)
+            need_restart = False
+            with self.lock:
+                pipe = self.pipeline
+                if pipe is not None:
+                    bus = pipe.get_bus()
+                    while True:
+                        msg = bus.pop()
+                        if msg is None:
+                            break
+                        if msg.type == Gst.MessageType.ERROR:
+                            err, dbg = msg.parse_error()
+                            log(f"GStreamer ERROR on {self.active_lens}: {err}")
+                            need_restart = True
+                            break
+                        elif msg.type == Gst.MessageType.EOS:
+                            log(f"GStreamer EOS on {self.active_lens}")
+                            need_restart = True
+                            break
+                # Also detect changes to override file even without SIGUSR1
+                cur_override = read_video20_source()
+                if cur_override != self.video20_source:
+                    need_restart = True
+            if need_restart:
+                with self.lock:
+                    if self.pipeline is not None and (
+                        read_video20_source() == self.video20_source
+                    ):
+                        # Real pipeline error -> stop so reconcile restarts cleanly
+                        self._stop_pipeline_locked()
+                self.reconcile()
+
+    def run(self):
+        # Ensure default override file exists with "front"
+        if not os.path.exists(OVERRIDE_PATH):
+            try:
+                with open(OVERRIDE_PATH, "w", encoding="utf-8") as f:
+                    f.write("front\n")
+            except Exception:
+                pass
+        self.video20_source = read_video20_source()
+
+        # Wait up to 10s for /dev/video20 & /dev/video21 to appear
+        for _ in range(50):
+            if os.path.exists(DEV_FRONT) and os.path.exists(DEV_REAR):
+                break
+            time.sleep(0.2)
+
+        for dev in (DEV_FRONT, DEV_REAR):
+            self.fds[dev] = setup_v4l2_output(dev)
+
+        poller = select.poll()
+        fd_to_dev = {}
+        for dev, fd in self.fds.items():
+            poller.register(fd, select.POLLPRI)
+            fd_to_dev[fd] = dev
+
+        def on_sigusr1(signum, frame):
+            log("Received SIGUSR1 -> reconciling camera source")
+            self._resync_event.set()
+
+        def on_sigterm(signum, frame):
+            log(f"Received signal {signum} -> shutting down cleanly")
+            self.running = False
+            self._resync_event.set()
+
+        signal.signal(signal.SIGUSR1, on_sigusr1)
+        signal.signal(signal.SIGTERM, on_sigterm)
+        signal.signal(signal.SIGINT, on_sigterm)
+
+        watcher = threading.Thread(target=self._bus_watch_loop, daemon=True)
+        watcher.start()
+        self.write_status()
+        log("Ready (idle, 0% CPU until an app starts streaming /dev/video20 or /dev/video21)")
+
+        try:
+            while self.running:
+                events = poller.poll(300)  # 300ms timeout so signals are prompt
+                changed = False
+                for fd, mask in events:
+                    if mask & select.POLLPRI:
+                        dev = fd_to_dev[fd]
+                        ev = bytearray(136)
+                        try:
+                            fcntl.ioctl(fd, VIDIOC_DQEVENT, ev)
+                        except OSError:
+                            continue
+                        ev_type = struct.unpack_from("<I", ev, 0)[0]
+                        if ev_type == V4L2_EVENT_PRI_CLIENT_USAGE:
+                            cnt = struct.unpack_from("<I", ev, 8)[0]
+                            if self.clients.get(dev) != cnt:
+                                log(f"Event {dev}: active capture clients = {cnt}")
+                                self.clients[dev] = cnt
+                                changed = True
+                if changed or self._resync_event.is_set():
+                    self._resync_event.clear()
+                    self.reconcile()
+        finally:
+            with self.lock:
+                self._stop_pipeline_locked()
+                self.write_status()
+            for dev, fd in self.fds.items():
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+            log("Exited cleanly")
+
+
+if __name__ == "__main__":
+    VirtualCamRelay().run()

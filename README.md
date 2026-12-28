@@ -15,8 +15,8 @@
 本项目在社区 `dbr-w00` 主线移植基础上，针对 **2023 款柔光版（`DBR-W10`）** 完成了多项关键底层攻关，实现了接近日常主力机级别的桌面 Linux 体验：
 
 1. **根治 SM8250 随机硬死机（XPU 内存黑洞 Bug）**：定位并修复设备树中重复 `/memory` 节点重新暴露 `0xbbb00000..0xc0000000`（69 MB 固件黑洞）以及 `0x80000000..0x90500000` 区间 4 处漏标 `no-map`（6.3 MB）的致命缺陷，彻底消除大文件写入、解包、浏览器多开时的单核 AXI 总线硬锁死。
-2. **前置摄像头（SK Hynix `HI846` 8MP）主线 Linux 点亮**：攻克社区长期卡点——定位到 `gpio153`（`CAM_FRONT_VDIG` 1.2V）属于 SM8250 **EGPIO** 引脚（主线 `pinctrl-sm8250.c` 漏配 `BIT(11)/BIT(12)`），从原厂 CamX 逆向还原 24 MHz 4-lane 初始化序列并实现完整出图。
-3. **后置摄像头（`S5K3L6` 13MP + `FP5510` VCM）可用**：修复 `/dev/dma_heap/system` 权限与 VCM 上电默认超焦距（`default_focus=260`），GNOME Snapshot / PipeWire / libcamera 双摄切换流畅出图。
+2. **前置摄像头（SK Hynix `HI846` 8MP）与后置摄像头（`S5K3L6` 13MP + `FP5510`）全面打通**：攻克 `gpio153` EGPIO 前摄供电、修复 SM8250 `i2c-qcom-cci` 休眠后切换超时与 `qcom-camss` 停流卡死、修正横屏方向与后置 180° 倒置；基于原厂 5 色温 CCM + `libcamera 0.7.0` SoftISP 补丁根治暗部偏紫/强光偏粉/逆光偏绿。
+3. **微信 / QQ / 飞书 / 腾讯会议通用摄像头 +「相机助手」**：通过 `v4l2loopback` + 零空闲占用接力服务 `dbr-vcam-relay` 让第三方视频通话软件默认调用前置摄像头且支持通话中随时热切后置（自动正立）；配套顶栏托盘 `dbr-camera-tray` 与 GTK4 浮窗 `dbr-camera-panel` 提供后置 `fp5510` 四档预设及滑块手动调焦。
 4. **华为 M-Pencil 2 代完整体验**：实现 240 Hz 压感与倾角输入、Wayland/Mutter 精准坐标系对齐、`ILITEK_TDDI` 触控防掉帧守护，以及基于 `CPS8601`（`i2c-3 0x41`）的**磁吸无线充电**。
 5. **四扬声器、USB-C OTG 与桌面细节打磨**：自编译四颗 `TFA9874` 功放驱动与 WirePlumber `S16LE` 调优、修复 USB Type-C Host OTG、移除不稳定的 670 MHz GPU 超频档、隐藏内置 UFS 原厂小分区、集成顶栏手动虚拟键盘开关。
 
@@ -58,8 +58,8 @@
 | **手指触控** | `ILITEK_TDDI` (SPI) | ✅ 正常 | `dbr_pen_probe.ko` (v4) 过滤 `0xFFFF` 异常帧 + 修复锁屏唤醒 AB-BA 死锁 + DPMS 看门狗防掉触控 |
 | **手写笔输入** | 华为 M-Pencil 2 代 | ✅ 正常 | 240 Hz 坐标、压感、倾角正常，横竖屏坐标精准对齐 |
 | **手写笔充电** | `CPS8601` (`i2c-3 0x41`) | ✅ 正常 | `dbr-pen-charger.py` 守护进程支持磁吸无线充电 |
-| **前置摄像头** | SK Hynix `HI846` (8MP) | ✅ 正常 | 首发适配：`gpio153` EGPIO 使能 + `CSIPHY2` 4-lane，支持最高 3200×2400 |
-| **后置摄像头** | Samsung `S5K3L6` (13MP) + `FP5510` | ⚠️ 基本正常 | 1080p 30fps 清晰出图；`fp5510.ko` 默认写入超焦距 `260`（暂未做连续自动对焦） |
+| **前置摄像头** | SK Hynix `HI846` (8MP) | ✅ 正常 | 首发适配：`gpio153` EGPIO + 5 色温原厂 CCM & SoftISP 色彩校准 + 横屏正立 + 微信/会议默认调用 |
+| **后置摄像头** | Samsung `S5K3L6` (13MP) + `FP5510` | ✅ 正常 | 5 色温原厂 CCM & SoftISP 色彩校准 + 横屏 180° 正立；支持「相机助手」浮窗/顶栏四档预设与 `0..1023` 手动调焦及微信通话中热切换 |
 | **四扬声器** | 4× NXP `TFA9874` (`i2c-3 0x34..37`) | ✅ 正常 | `snd-soc-dbr-tfa9874.ko` + UCM + WirePlumber `S16LE` 调优 |
 | **麦克风** | `ES7243E` | ⚠️ 可用 | 系统底层录音正常；部分第三方应用（如微信）对采样格式/增益较敏感，持续优化中 |
 | **Wi-Fi 6** | Qualcomm `QCA6390/6391` (`ath11k_pci`) | ✅ 正常 | 已持久化关闭 Wi-Fi Power Save 提升稳定性 |
@@ -143,9 +143,17 @@
 
 ---
 
-### 3. 后置摄像头（`S5K3L6` + `FP5510`）与 DMA-Heap 修复
-- **问题 1**：非 root 用户的 PipeWire/libcamera 无法访问 `/dev/dma_heap/system`，导致 GNOME Snapshot 报无法连接相机（而 root 直接运行会误抢 32 MB `reserved` CMA 池导致分配失败）。通过 `etc/udev/rules.d/99-dbr-dma-heap.rules` 放开 `/dev/dma_heap/system` 权限至 `video` 组彻底解决。
-- **问题 2**：`fp5510` 音圈马达（VCM）默认焦距处于极近距离导致远景模糊。修改 `drivers/front-cam/fp5510.c`，在 VCM `power_on()` 时自动写入 `default_focus = 260`（超焦距），日常拍摄远近均清晰。
+### 3. 双摄稳定切换、色彩校准、后置调焦与微信/会议通用虚拟摄像头（v1.0.2）
+- **双摄切换黑屏与横屏方向修复**：
+  - 修复 SM8250 `i2c-qcom-cci` 经 runtime PM 后队列 FSM 卡死导致的 `-110` 超时（`cci_resume()` 补做 `cci_reset()`），以及 `qcom-camss` 停流/启流失败时未完整回滚 subdev 的问题；
+  - 为 `hi846.ko` 与 `s5k3l6.ko` 新增 `rotation` 模块参数并配置 `99-dbr-camera-rotation.conf`（前 `0°` / 后 `180°`），横屏预览正立无倒置。
+- **原厂 5 色温 CCM + `libcamera 0.7.0` SoftISP 4 项补丁（彻底消除偏色）**：
+  - 从原厂 HarmonyOS 调优配置提取 `hi846.yaml` / `s5k3l6.yaml` 5 色温 CCM 与黑电平（`3584`）；
+  - 补丁 `drivers/camera-fixes/libcamera-patch/fix-softisp-blc-and-init.patch` 修复 SoftISP 黑电平顺序（消暗部偏紫）、CCM 前白平衡高光钳位（消强光窗户偏粉红）、AWB 排除饱和像素（消逆光墙面/肤色偏绿）以及首帧 `debayerParams_` 未初始化崩溃。
+- **微信 / QQ / 飞书 / 腾讯会议通用摄像头 +「相机助手」**：
+  - 通过 `v4l2loopback`（`/dev/video20` 默认前置、`/dev/video21` 后置）+ 零空闲占用事件驱动接力服务 `dbr-vcam-relay`，让所有标准 V4L2 应用开箱默认调用前置，后置经 `videoflip video-direction=auto` 自动正立，同时通过 WirePlumber 规则屏蔽避免系统相机出现重复设备；
+  - 配套顶部状态栏托盘 `dbr-camera-tray`（就在微信图标旁）与 GTK4 浮窗 `dbr-camera-panel`（固定于 Dock），通话中途 1 键热切换前置/后置，并支持后置 `fp5510` 音圈马达四档预设（远景 120 / 常规 260 / 近景 460 / 微距 720）与 `0..1023` 连续触控调焦。
+- **DMA-Heap 权限与默认超焦距**：通过 `99-dbr-dma-heap.rules` 放开 `/dev/dma_heap/system` 权限至 `video` 组；`fp5510.ko` 上电默认写入超焦距 `260`。
 
 ---
 
@@ -176,9 +184,10 @@
 ├── dts/                              # 最终修复版设备树源码与 FIT 描述
 │   ├── fcam-memfix.dts
 │   └── dbr-w00-fcam-memfix.its
-├── drivers/                          # 自编译内核模块源码（GPL-2.0）
+├── drivers/                          # 自编译内核模块源码与补丁（GPL-2.0）
 │   ├── pen-probe/                    # dbr_pen_probe.c (ILITEK 防掉触控 + 手写笔原始帧)
-│   ├── front-cam/                    # hi846.c + hi846_dbr_regs.h + fp5510.c
+│   ├── front-cam/                    # hi846.c (含 rotation 参数) + hi846_dbr_regs.h + fp5510.c
+│   ├── camera-fixes/                 # CAMSS/CCI/S5K3L6 内核补丁 + libcamera 0.7.0 SoftISP 补丁
 │   └── tfa9874-fix/                  # dbr-tfa9874.c + dbr-tfa9874-tables.h
 ├── firmware/
 │   └── README.txt                    # 9008 Loader / ABL 放置说明（仓库不含闭源二进制）
@@ -189,15 +198,20 @@
 │   └── 99_edl_restore_harmonyos.sh
 └── rootfs-overlay/                   # 平板 Ubuntu 端自定义配置、服务与扩展
     ├── etc/
-    │   ├── modules-load.d/
-    │   ├── modprobe.d/
+    │   ├── modules-load.d/           # 含 99-dbr-v4l2loopback.conf
+    │   ├── modprobe.d/               # 含 99-dbr-camera-rotation.conf, 99-dbr-v4l2loopback.conf
     │   ├── NetworkManager/
-    │   ├── systemd/system/
-    │   ├── udev/rules.d/
-    │   └── wireplumber/wireplumber.conf.d/
+    │   ├── systemd/
+    │   │   ├── system/               # 触控/手写笔/稳定性系统服务
+    │   │   └── user/                 # dbr-vcam-relay.service, dbr-camera-tray.service
+    │   ├── udev/rules.d/             # 含 99-dbr-v4l2loopback.rules
+    │   └── wireplumber/wireplumber.conf.d/ # 含 99-dbr-ignore-v4l2loopback.conf
     ├── usr/
-    │   ├── local/bin/                # dbr-mpencil.py, dbr-pen-charger.py, bt-pair-accessory.sh 等
-    │   └── share/alsa/ucm2/
+    │   ├── local/bin/                # dbr-mpencil.py, dbr-vcam-relay, dbr-camera-panel, dbr-camera-tray 等
+    │   └── share/
+    │       ├── alsa/ucm2/
+    │       ├── applications/         # dbr-camera-panel.desktop (相机助手)
+    │       └── libcamera/ipa/simple/ # hi846.yaml, s5k3l6.yaml (5 色温原厂 CCM)
     └── gnome-extensions/
         └── osk-button@dbr-w10/
 ```
@@ -226,16 +240,26 @@
 2. 将最终稳定版 FIT 镜像 `dbr-w10-fcam-memfix.itb`（SHA256：`4e00b270e66e274f658b334795af6df6fe417934ece59bcd1a950dd640ba9370`）刷入 **`reserved3`** 分区。
 3. 格式化并部署 Ubuntu 26.04 LTS ARM64 根文件系统到 `userdata` 分区，解压内核模块 `modules-6.12.0.tar.gz` 到 `/usr/lib/modules/6.12.0/`。
 
-### 三、部署本仓库自定义驱动与服务（在平板 root 下执行）
-1. 将编译好的内核模块（`dbr_pen_probe.ko`、`hi846.ko`、`fp5510.ko`、`snd-soc-dbr-tfa9874.ko`、`s5k3l6.ko`）放入 `/usr/lib/modules/6.12.0/extra/` 并运行：
+### 三、部署本仓库自定义驱动与服务（在平板下执行）
+1. 部署基础与相机修复内核模块（对应 Release `v1.0.1` + `v1.0.2`）：
    ```bash
-   depmod -a 6.12.0
+   sudo tar -xzf dbr-w10-extra-modules-6.12.0.tar.gz -C /usr/lib/modules/6.12.0/extra/
+   sudo tar -xzf dbr-w10-camera-modules-6.12.0.tar.gz -C /usr/lib/modules/6.12.0/
+   sudo depmod -a 6.12.0
    ```
-2. 将 `rootfs-overlay/` 下的 `etc/`、`usr/` 对应文件复制到平板根目录，赋予 `/usr/local/bin/*.py` 与 `*.sh` 可执行权限，并启用服务：
+2. 部署 `libcamera 0.7.0` SoftISP 偏色修复与双摄调色表（Ubuntu 26.04 ARM64）：
    ```bash
-   udevadm control --reload-rules && udevadm trigger
-   systemctl daemon-reload
-   systemctl enable --now dbr-cpu7-stability.service dbr-mpencil.service dbr-pen-charger.service
+   sudo tar -xzf dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz -C /
+   ```
+3. 将 `rootfs-overlay/` 下的 `etc/`、`usr/` 对应文件合并到平板根目录，赋予 `/usr/local/bin/*` 可执行权限，并启用系统服务与摄像头用户服务：
+   ```bash
+   sudo udevadm control --reload-rules && sudo udevadm trigger
+   sudo update-desktop-database /usr/share/applications
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now dbr-cpu7-stability.service dbr-mpencil.service dbr-pen-charger.service
+   # 普通桌面用户下启用按需虚拟摄像头接力与顶栏「相机助手」托盘：
+   systemctl --user daemon-reload
+   systemctl --user enable --now dbr-vcam-relay.service dbr-camera-tray.service
    ```
 
 ### 四、日常更新 Linux FIT 内核（仅写 `reserved3`）
@@ -264,7 +288,7 @@ sudo sync && sudo reboot
 ## 已知问题与后续计划（Roadmap）
 
 - [ ] **深度休眠（Suspend/Resume）**：当前 S3 深度休眠唤醒存在 DPU 帧超时及断网问题，建议在 GNOME 电源设置与 `/etc/systemd/logind.conf` 中关闭自动挂起，仅保留熄屏锁屏。
-- [ ] **后置摄像头连续自动对焦（CAF）**：目前 `fp5510.ko` 采用固定超焦距 `260` 方案，待与 libcamera 3A 算法联动完善连续对焦。
+- [ ] **后置摄像头连续自动对焦（CAF）**：目前可通过「相机助手」顶栏/浮窗手动调节 `fp5510` 焦距（预设四档 + `0..1023` 滑块），后续计划与 libcamera 3A 联动完善全自动连续对焦。
 - [ ] **微信/第三方应用麦克风格式兼容**：为 `ES7243E` 麦克风补充 WirePlumber `S16LE` 格式与增益配置文件。
 - [ ] **向上游提交补丁**：向主线 Linux 提交 `pinctrl-sm8250.c` 的 `egpio_present/egpio_enable` 补丁及 `DBR-W10` 设备树内存黑洞修复。
 

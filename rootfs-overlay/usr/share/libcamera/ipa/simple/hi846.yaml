@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: CC0-1.0
+# HUAWEI MatePad 11 (2023) DBR-W10 - Front Camera (SK Hynix Hi-846 / c417uvo_m0a0)
+# Multi-CT Color Correction Matrices extracted from stock HarmonyOS
+# /odm/lib64/camera/com.qti.tuned.c417uvo_m0a0.bin (cc13_ipe, enable=1).
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+      blackLevel: 3584
+  - Awb:
+  - Ccm:
+      ccms:
+        - ct: 2400
+          ccm: [  1.6930, -0.7843,  0.0912,
+                 -0.2924,  1.3866, -0.0941,
+                 -0.1408, -0.9197,  2.0606 ]
+        - ct: 2950
+          ccm: [  1.6930, -0.7843,  0.0912,
+                 -0.3324,  1.4266, -0.0941,
+                 -0.1208, -0.9197,  2.0406 ]
+        - ct: 3925
+          ccm: [  1.9884, -1.1910,  0.2027,
+                 -0.2635,  1.5461, -0.2826,
+                  0.0741, -1.1155,  2.0414 ]
+        - ct: 5050
+          ccm: [  1.9826, -1.0721,  0.0895,
+                 -0.1653,  1.3771, -0.2118,
+                  0.2118, -1.0101,  1.7983 ]
+        - ct: 6500
+          ccm: [  1.9826, -1.0721,  0.0895,
+                 -0.0753,  1.2871, -0.2118,
+                  0.1318, -1.0401,  1.9083 ]
+  - Adjust:
+  - Agc:
+...

@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""
+HUAWEI MatePad 11 (2023) DBR-W10 - Top-Bar Camera Helper Tray (相机助手状态栏快捷切换)
+Registers a native StatusNotifierItem + Dbusmenu icon in GNOME Shell's top bar
+(right next to WeChat / QQ / Feishu) for 1-tap Front <-> Rear hot-swap during video
+calls, quick rear fp5510 focus presets, and launching the full floating slider panel.
+"""
+
+import errno
+import fcntl
+import glob
+import json
+import os
+import signal
+import struct
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Dbusmenu", "0.4")
+from gi.repository import Dbusmenu, Gio, GLib
+
+VIDIOC_S_CTRL = 0xC008561C
+V4L2_CID_FOCUS_ABSOLUTE = 0x009A090A
+
+FOCUS_PRESETS = [
+    ("远景", 120),
+    ("常规", 260),
+    ("近景", 460),
+    ("微距", 720),
+]
+
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+OVERRIDE_PATH = os.path.join(RUNTIME_DIR, "dbr-vcam-video20-source")
+STATUS_PATH = os.path.join(RUNTIME_DIR, "dbr-vcam-status.json")
+
+SNI_OBJ_PATH = "/StatusNotifierItem"
+MENU_OBJ_PATH = "/MenuBar"
+
+SNI_INTROSPECTION_XML = """
+<node>
+  <interface name="org.kde.StatusNotifierItem">
+    <method name="ContextMenu">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+    </method>
+    <method name="Activate">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+    </method>
+    <method name="SecondaryActivate">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+    </method>
+    <method name="Scroll">
+      <arg name="delta" type="i" direction="in"/>
+      <arg name="orientation" type="s" direction="in"/>
+    </method>
+    <method name="ProvideXdgActivationToken">
+      <arg name="token" type="s" direction="in"/>
+    </method>
+    <signal name="NewTitle"/>
+    <signal name="NewIcon"/>
+    <signal name="NewAttentionIcon"/>
+    <signal name="NewOverlayIcon"/>
+    <signal name="NewToolTip"/>
+    <signal name="NewStatus">
+      <arg name="status" type="s"/>
+    </signal>
+    <property name="Category" type="s" access="read"/>
+    <property name="Id" type="s" access="read"/>
+    <property name="Title" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="WindowId" type="i" access="read"/>
+    <property name="IconThemePath" type="s" access="read"/>
+    <property name="IconName" type="s" access="read"/>
+    <property name="IconPixmap" type="a(iiay)" access="read"/>
+    <property name="OverlayIconName" type="s" access="read"/>
+    <property name="OverlayIconPixmap" type="a(iiay)" access="read"/>
+    <property name="AttentionIconName" type="s" access="read"/>
+    <property name="AttentionIconPixmap" type="a(iiay)" access="read"/>
+    <property name="AttentionMovieName" type="s" access="read"/>
+    <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+    <property name="ItemIsMenu" type="b" access="read"/>
+    <property name="Menu" type="o" access="read"/>
+  </interface>
+</node>
+"""
+
+
+def read_video20_source():
+    try:
+        val = open(OVERRIDE_PATH, "r", encoding="utf-8").read().strip().lower()
+        if val in ("front", "rear"):
+            return val
+    except OSError:
+        pass
+    return "front"
+
+
+def write_video20_source(lens):
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    tmp = OVERRIDE_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(f"{lens}\n")
+    os.replace(tmp, OVERRIDE_PATH)
+    subprocess.Popen(
+        ["systemctl", "--user", "kill", "-s", "USR1", "dbr-vcam-relay.service"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def read_relay_status():
+    try:
+        with open(STATUS_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def find_fp5510_subdev():
+    for name_path in sorted(glob.glob("/sys/class/video4linux/v4l-subdev*/name")):
+        try:
+            name = open(name_path, "r", encoding="utf-8").read().strip()
+            if name.startswith("fp5510"):
+                return f"/dev/{os.path.basename(os.path.dirname(name_path))}"
+        except OSError:
+            continue
+    return None
+
+
+def set_fp5510_focus(value):
+    dev = find_fp5510_subdev()
+    if not dev:
+        return False, "未找到后置对焦马达"
+    try:
+        fd = os.open(dev, os.O_RDWR)
+        try:
+            buf = bytearray(struct.pack("<Ii", V4L2_CID_FOCUS_ABSOLUTE, int(value)))
+            fcntl.ioctl(fd, VIDIOC_S_CTRL, buf)
+            return True, f"后置已对焦至 {value}"
+        finally:
+            os.close(fd)
+    except OSError as e:
+        if e.errno in (errno.ETIMEDOUT, errno.EIO, errno.ENXIO, errno.EAGAIN):
+            return False, "请先开启后置摄像头预览后再调焦"
+        return False, f"调焦失败: {e.strerror}"
+
+
+def send_notify(title, body):
+    try:
+        subprocess.Popen(
+            ["notify-send", "-a", "相机助手", "-i", "camera-switch-symbolic", "-t", "2200", title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+class CameraTrayService:
+    def __init__(self):
+        self.loop = GLib.MainLoop()
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.bus_name = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
+        self._last_icon = ""
+        self._last_tooltip = ""
+        self._last_state_key = None
+
+        self._build_menu()
+        self._export_sni()
+        self._watch_watcher()
+        self._own_name()
+        GLib.timeout_add(1000, self._refresh_state)
+
+    def _make_item(self, label, enabled=True, toggle_type=None, active=False, callback=None):
+        item = Dbusmenu.Menuitem.new()
+        item.property_set(Dbusmenu.MENUITEM_PROP_LABEL, label)
+        item.property_set_bool(Dbusmenu.MENUITEM_PROP_ENABLED, enabled)
+        item.property_set_bool(Dbusmenu.MENUITEM_PROP_VISIBLE, True)
+        if toggle_type:
+            item.property_set(Dbusmenu.MENUITEM_PROP_TOGGLE_TYPE, toggle_type)
+            item.property_set_int(
+                Dbusmenu.MENUITEM_PROP_TOGGLE_STATE,
+                Dbusmenu.MENUITEM_TOGGLE_STATE_CHECKED if active else Dbusmenu.MENUITEM_TOGGLE_STATE_UNCHECKED,
+            )
+        if callback is not None:
+            item.connect("item-activated", lambda _mi, _ts, cb=callback: cb())
+        return item
+
+    def _make_sep(self):
+        sep = Dbusmenu.Menuitem.new()
+        sep.property_set(Dbusmenu.MENUITEM_PROP_TYPE, Dbusmenu.CLIENT_TYPES_SEPARATOR)
+        sep.property_set_bool(Dbusmenu.MENUITEM_PROP_VISIBLE, True)
+        return sep
+
+    def _build_menu(self):
+        self.menu_server = Dbusmenu.Server.new(MENU_OBJ_PATH)
+        root = Dbusmenu.Menuitem.new()
+
+        self.mi_status = self._make_item("相机助手 · 待机（默认前置）", enabled=False)
+        root.child_append(self.mi_status)
+        root.child_append(self._make_sep())
+
+        cur = read_video20_source()
+        self.mi_front = self._make_item(
+            "通话镜头：前置摄像头（默认）",
+            toggle_type=Dbusmenu.MENUITEM_TOGGLE_RADIO,
+            active=(cur == "front"),
+            callback=lambda: self._switch_lens("front"),
+        )
+        self.mi_rear = self._make_item(
+            "通话镜头：切换为后置摄像头",
+            toggle_type=Dbusmenu.MENUITEM_TOGGLE_RADIO,
+            active=(cur == "rear"),
+            callback=lambda: self._switch_lens("rear"),
+        )
+        root.child_append(self.mi_front)
+        root.child_append(self.mi_rear)
+        root.child_append(self._make_sep())
+
+        for name, val in FOCUS_PRESETS:
+            mi = self._make_item(
+                f"后置对焦：{name} ({val})",
+                callback=lambda v=val, n=name: self._apply_focus(n, v),
+            )
+            root.child_append(mi)
+
+        root.child_append(self._make_sep())
+        root.child_append(self._make_item("打开「相机助手」完整调焦浮窗...", callback=self._open_panel))
+        root.child_append(self._make_item("打开系统「相机」", callback=self._open_snapshot))
+
+        self.menu_server.set_root(root)
+
+    def _switch_lens(self, lens):
+        try:
+            write_video20_source(lens)
+            self._refresh_state(force=True)
+            cn = "后置摄像头" if lens == "rear" else "前置摄像头（默认）"
+            send_notify("已切换通话镜头", f"当前已切换为：{cn}")
+        except OSError as e:
+            send_notify("切换镜头失败", str(e))
+
+    def _apply_focus(self, name, val):
+        ok, msg = set_fp5510_focus(val)
+        send_notify(f"后置对焦 · {name}" if ok else "后置对焦提示", msg)
+
+    def _open_panel(self):
+        subprocess.Popen(["/usr/local/bin/dbr-camera-panel"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _open_snapshot(self):
+        subprocess.Popen(["snapshot"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _current_icon_name(self):
+        st = read_relay_status()
+        lens = st.get("active_lens") or read_video20_source()
+        return "camera-photo-symbolic" if lens == "rear" else "camera-switch-symbolic"
+
+    def _current_tooltip_desc(self):
+        st = read_relay_status()
+        cur = read_video20_source()
+        streaming = bool(st.get("streaming"))
+        lens = st.get("active_lens") or cur
+        lens_cn = "后置" if lens == "rear" else "前置"
+        if streaming:
+            fps = st.get("fps", 0.0)
+            fps_s = f" {fps:.0f} fps" if fps >= 1.0 else ""
+            return f"通话中 · {lens_cn}摄像头{fps_s}（点击切换镜头）"
+        return f"待机中 · 默认{lens_cn}（点击切换镜头 / 后置调焦）"
+
+    def _refresh_state(self, force=False):
+        st = read_relay_status()
+        cur = read_video20_source()
+        streaming = bool(st.get("streaming"))
+        active_lens = st.get("active_lens")
+        fps = round(st.get("fps", 0.0)) if streaming else 0
+        key = (cur, streaming, active_lens, fps)
+        if not force and key == self._last_state_key:
+            return True
+        self._last_state_key = key
+
+        lens = active_lens or cur
+        lens_cn = "后置" if lens == "rear" else "前置"
+        if streaming:
+            fps_s = f" · {fps} fps" if fps >= 1 else ""
+            self.mi_status.property_set(Dbusmenu.MENUITEM_PROP_LABEL, f"状态：通话中 ({lens_cn}{fps_s})")
+        else:
+            self.mi_status.property_set(Dbusmenu.MENUITEM_PROP_LABEL, f"状态：待机（下次通话：{lens_cn}）")
+
+        self.mi_front.property_set_int(
+            Dbusmenu.MENUITEM_PROP_TOGGLE_STATE,
+            Dbusmenu.MENUITEM_TOGGLE_STATE_CHECKED if cur == "front" else Dbusmenu.MENUITEM_TOGGLE_STATE_UNCHECKED,
+        )
+        self.mi_rear.property_set_int(
+            Dbusmenu.MENUITEM_PROP_TOGGLE_STATE,
+            Dbusmenu.MENUITEM_TOGGLE_STATE_CHECKED if cur == "rear" else Dbusmenu.MENUITEM_TOGGLE_STATE_UNCHECKED,
+        )
+
+        icon = self._current_icon_name()
+        if icon != self._last_icon:
+            self._last_icon = icon
+            self._emit_sni_signal("NewIcon")
+
+        tip = self._current_tooltip_desc()
+        if tip != self._last_tooltip:
+            self._last_tooltip = tip
+            self._emit_sni_signal("NewToolTip")
+
+        return True
+
+    def _emit_sni_signal(self, name):
+        try:
+            self.bus.emit_signal(None, SNI_OBJ_PATH, "org.kde.StatusNotifierItem", name, None)
+        except Exception:
+            pass
+
+    def _on_method_call(self, _conn, _sender, _path, _iface, method, _params, invocation):
+        if method == "Activate":
+            self._open_panel()
+        elif method == "SecondaryActivate":
+            cur = read_video20_source()
+            self._switch_lens("rear" if cur == "front" else "front")
+        invocation.return_value(None)
+
+    def _on_get_property(self, _conn, _sender, _path, _iface, prop):
+        if prop == "Category":
+            return GLib.Variant("s", "ApplicationStatus")
+        if prop == "Id":
+            return GLib.Variant("s", "dbr-camera-helper")
+        if prop == "Title":
+            return GLib.Variant("s", "相机助手")
+        if prop == "Status":
+            return GLib.Variant("s", "Active")
+        if prop == "WindowId":
+            return GLib.Variant("i", 0)
+        if prop == "IconThemePath":
+            return GLib.Variant("s", "")
+        if prop == "IconName":
+            return GLib.Variant("s", self._current_icon_name())
+        if prop == "IconPixmap":
+            return GLib.Variant("a(iiay)", [])
+        if prop == "OverlayIconName":
+            return GLib.Variant("s", "")
+        if prop == "OverlayIconPixmap":
+            return GLib.Variant("a(iiay)", [])
+        if prop == "AttentionIconName":
+            return GLib.Variant("s", "")
+        if prop == "AttentionIconPixmap":
+            return GLib.Variant("a(iiay)", [])
+        if prop == "AttentionMovieName":
+            return GLib.Variant("s", "")
+        if prop == "ToolTip":
+            return GLib.Variant(
+                "(sa(iiay)ss)",
+                (self._current_icon_name(), [], "相机助手", self._current_tooltip_desc()),
+            )
+        if prop == "ItemIsMenu":
+            return GLib.Variant("b", True)
+        if prop == "Menu":
+            return GLib.Variant("o", MENU_OBJ_PATH)
+        return None
+
+    def _export_sni(self):
+        info = Gio.DBusNodeInfo.new_for_xml(SNI_INTROSPECTION_XML)
+        self.bus.register_object(
+            SNI_OBJ_PATH,
+            info.interfaces[0],
+            self._on_method_call,
+            self._on_get_property,
+            None,
+        )
+
+    def _register_with_watcher(self):
+        try:
+            self.bus.call_sync(
+                "org.kde.StatusNotifierWatcher",
+                "/StatusNotifierWatcher",
+                "org.kde.StatusNotifierWatcher",
+                "RegisterStatusNotifierItem",
+                GLib.Variant("(s)", (self.bus_name,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            print(f"dbr-camera-tray: registered {self.bus_name} with StatusNotifierWatcher", flush=True)
+        except Exception as e:
+            print(f"dbr-camera-tray: watcher not ready yet ({e})", flush=True)
+
+    def _watch_watcher(self):
+        Gio.bus_watch_name_on_connection(
+            self.bus,
+            "org.kde.StatusNotifierWatcher",
+            Gio.BusNameWatcherFlags.NONE,
+            lambda _conn, _name, _owner: self._register_with_watcher(),
+            None,
+        )
+
+    def _own_name(self):
+        Gio.bus_own_name_on_connection(
+            self.bus,
+            self.bus_name,
+            Gio.BusNameOwnerFlags.NONE,
+            lambda _conn, _name: self._register_with_watcher(),
+            None,
+        )
+
+    def run(self):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (self.loop.quit(), False)[1])
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: (self.loop.quit(), False)[1])
+        self._refresh_state(force=True)
+        self.loop.run()
+
+
+if __name__ == "__main__":
+    CameraTrayService().run()

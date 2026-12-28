@@ -1,0 +1,13 @@
+[Unit]
+Description=HUAWEI MatePad 11 (2023) Top-Bar Camera Helper Tray (Lens Switcher & Focus)
+After=dbr-vcam-relay.service
+Wants=dbr-vcam-relay.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/dbr-camera-tray
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,226 @@
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -32,6 +32,10 @@
+ 	 */
+ 	RGB<uint64_t> sum_;
+ 	/**
++	 * \brief Count of non-saturated pixels accumulated into sum_ for AWB
++	 */
++	uint64_t awbPixelCount;
++	/**
+ 	 * \brief Number of bins in the yHistogram
+ 	 */
+ 	static constexpr unsigned int kYHistogramSize = 64;
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -172,22 +172,27 @@
+                                           \
+ 	uint64_t sumR = 0;                \
+ 	uint64_t sumG = 0;                \
+-	uint64_t sumB = 0;
+-
+-#define SWSTATS_ACCUMULATE_LINE_STATS(div) \
+-	sumR += r;                         \
+-	sumG += g;                         \
+-	sumB += b;                         \
+-                                           \
+-	yVal = r * kRedYMul;               \
+-	yVal += g * kGreenYMul;            \
+-	yVal += b * kBlueYMul;             \
++	uint64_t sumB = 0;                \
++	uint64_t awbCount = 0;
++
++#define SWSTATS_ACCUMULATE_LINE_STATS(div)                                                        \
++	if (r < (240U * (div)) && g < (240U * (div)) && b < (240U * (div))) {                     \
++		sumR += r / (div);                                                                \
++		sumG += g / (div);                                                                \
++		sumB += b / (div);                                                                \
++		awbCount++;                                                                       \
++	}                                                                                         \
++                                                                                                  \
++	yVal = r * kRedYMul;                                                                      \
++	yVal += g * kGreenYMul;                                                                   \
++	yVal += b * kBlueYMul;                                                                    \
+ 	stats_.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;
+ 
+-#define SWSTATS_FINISH_LINE_STATS() \
+-	stats_.sum_.r() += sumR;    \
+-	stats_.sum_.g() += sumG;    \
+-	stats_.sum_.b() += sumB;
++#define SWSTATS_FINISH_LINE_STATS()        \
++	stats_.sum_.r() += sumR;           \
++	stats_.sum_.g() += sumG;           \
++	stats_.sum_.b() += sumB;           \
++	stats_.awbPixelCount += awbCount;
+ 
+ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[])
+ {
+@@ -333,6 +338,7 @@
+ 		LOG(SwStatsCpu, Error) << "Calling startFrame() without setWindow()";
+ 
+ 	stats_.sum_ = RGB<uint64_t>({ 0, 0, 0 });
++	stats_.awbPixelCount = 0;
+ 	stats_.yHistogram.fill(0);
+ }
+ 
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -58,7 +58,6 @@
+ 		  const SwIspStats *stats,
+ 		  ControlList &metadata)
+ {
+-	const SwIspStats::Histogram &histogram = stats->yHistogram;
+ 	const uint8_t blackLevel = context.activeState.blc.level;
+ 
+ 	const float mdGains[] = {
+@@ -75,8 +74,9 @@
+ 	 * would be off if they were computed from the whole brightness range
+ 	 * rather than from the sensor range.
+ 	 */
+-	const uint64_t nPixels = std::accumulate(
+-		histogram.begin(), histogram.end(), uint64_t(0));
++	const uint64_t nPixels = stats->awbPixelCount;
++	if (nPixels < 64)
++		return;
+ 	const uint64_t offset = blackLevel * nPixels;
+ 	const uint64_t minValid = 1;
+ 	/*
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -752,15 +752,12 @@
+ 
+ void DebayerCpu::updateGammaTable(DebayerParams &params)
+ {
+-	const RGB<float> blackLevel = params.blackLevel;
+-	/* Take let's say the green channel black level */
+-	const unsigned int blackIndex = blackLevel[1] * gammaTable_.size();
+-	const float gamma = params.gamma;
+-	const float contrastExp = params.contrastExp;
+-
+-	const float divisor = gammaTable_.size() - blackIndex - 1.0;
+-	for (unsigned int i = blackIndex; i < gammaTable_.size(); i++) {
+-		float normalized = (i - blackIndex) / divisor;
++	const float gamma = std::clamp(params.gamma, 0.1f, 4.0f);
++	const float contrastExp = std::clamp(params.contrastExp, 0.1f, 10.0f);
++
++	const float divisor = gammaTable_.size() - 1.0f;
++	for (unsigned int i = 0; i < gammaTable_.size(); i++) {
++		float normalized = i / divisor;
+ 		/* Convert 0..2 to 0..infinity; avoid actual inifinity at tan(pi/2) */
+ 		/* Apply simple S-curve */
+ 		if (normalized < 0.5)
+@@ -770,14 +767,6 @@
+ 		gammaTable_[i] = UINT8_MAX *
+ 				 std::pow(normalized, gamma);
+ 	}
+-	/*
+-	 * Due to CCM operations, the table lookup may reach indices below the black
+-	 * level. Let's set the table values below black level to the minimum
+-	 * non-black value to prevent problems when the minimum value is
+-	 * significantly non-zero (for example, when the image should be all grey).
+-	 */
+-	std::fill(gammaTable_.begin(), gammaTable_.begin() + blackIndex,
+-		  gammaTable_[blackIndex]);
+ }
+ 
+ void DebayerCpu::updateLookupTables(DebayerParams &params)
+@@ -794,8 +783,13 @@
+ 	};
+ 	const unsigned int gammaTableSize = gammaTable_.size();
+ 	const double div = static_cast<double>(kRGBLookupSize) / gammaTableSize;
++	const float blR = std::clamp(params.blackLevel.r(), 0.0f, 0.95f);
++	const float blG = std::clamp(params.blackLevel.g(), 0.0f, 0.95f);
++	const float blB = std::clamp(params.blackLevel.b(), 0.0f, 0.95f);
++	const float maxIdx = static_cast<float>(kRGBLookupSize - 1);
++
+ 	if (ccmEnabled_) {
+-		if (gammaUpdateNeeded ||
++		if (gammaUpdateNeeded || params.gains != params_.gains ||
+ 		    matrixChanged(params.combinedMatrix, params_.combinedMatrix)) {
+ 			auto &red = swapRedBlueGains_ ? blueCcm_ : redCcm_;
+ 			auto &green = greenCcm_;
+@@ -803,17 +797,36 @@
+ 			const unsigned int redIndex = swapRedBlueGains_ ? 2 : 0;
+ 			const unsigned int greenIndex = 1;
+ 			const unsigned int blueIndex = swapRedBlueGains_ ? 0 : 2;
++			const float gR = std::max(params.gains.r(), 1e-4f);
++			const float gG = std::max(params.gains.g(), 1e-4f);
++			const float gB = std::max(params.gains.b(), 1e-4f);
++			const float mR0 = params.combinedMatrix[redIndex][0] / gR;
++			const float mG0 = params.combinedMatrix[greenIndex][0] / gR;
++			const float mB0 = params.combinedMatrix[blueIndex][0] / gR;
++			const float mR1 = params.combinedMatrix[redIndex][1] / gG;
++			const float mG1 = params.combinedMatrix[greenIndex][1] / gG;
++			const float mB1 = params.combinedMatrix[blueIndex][1] / gG;
++			const float mR2 = params.combinedMatrix[redIndex][2] / gB;
++			const float mG2 = params.combinedMatrix[greenIndex][2] / gB;
++			const float mB2 = params.combinedMatrix[blueIndex][2] / gB;
+ 			for (unsigned int i = 0; i < kRGBLookupSize; i++) {
+-				red[i].r = std::round(i * params.combinedMatrix[redIndex][0]);
+-				red[i].g = std::round(i * params.combinedMatrix[greenIndex][0]);
+-				red[i].b = std::round(i * params.combinedMatrix[blueIndex][0]);
+-				green[i].r = std::round(i * params.combinedMatrix[redIndex][1]);
+-				green[i].g = std::round(i * params.combinedMatrix[greenIndex][1]);
+-				green[i].b = std::round(i * params.combinedMatrix[blueIndex][1]);
+-				blue[i].r = std::round(i * params.combinedMatrix[redIndex][2]);
+-				blue[i].g = std::round(i * params.combinedMatrix[greenIndex][2]);
+-				blue[i].b = std::round(i * params.combinedMatrix[blueIndex][2]);
+-				gammaLut_[i] = gammaTable_[i / div];
++				const float rLin = std::max(0.0f, i - blR * maxIdx) / (1.0f - blR);
++				const float gLin = std::max(0.0f, i - blG * maxIdx) / (1.0f - blG);
++				const float bLin = std::max(0.0f, i - blB * maxIdx) / (1.0f - blB);
++				/* Clamp white-balanced highlights before CCM so saturated white stays neutral white */
++				const float rWb = std::min(maxIdx, rLin * gR);
++				const float gWb = std::min(maxIdx, gLin * gG);
++				const float bWb = std::min(maxIdx, bLin * gB);
++				red[i].r = std::round(rWb * mR0);
++				red[i].g = std::round(rWb * mG0);
++				red[i].b = std::round(rWb * mB0);
++				green[i].r = std::round(gWb * mR1);
++				green[i].g = std::round(gWb * mG1);
++				green[i].b = std::round(gWb * mB1);
++				blue[i].r = std::round(bWb * mR2);
++				blue[i].g = std::round(bWb * mG2);
++				blue[i].b = std::round(bWb * mB2);
++				gammaLut_[i] = gammaTable_[static_cast<unsigned int>(i / div)];
+ 			}
+ 		}
+ 	} else {
+@@ -822,12 +835,18 @@
+ 			auto &red = swapRedBlueGains_ ? blue_ : red_;
+ 			auto &green = green_;
+ 			auto &blue = swapRedBlueGains_ ? red_ : blue_;
++			const double maxGam = static_cast<double>(gammaTableSize - 1);
+ 			for (unsigned int i = 0; i < kRGBLookupSize; i++) {
++				const float rLin = std::max(0.0f, i - blR * maxIdx) / (1.0f - blR);
++				const float gLin = std::max(0.0f, i - blG * maxIdx) / (1.0f - blG);
++				const float bLin = std::max(0.0f, i - blB * maxIdx) / (1.0f - blB);
+ 				/* Apply gamma after gain! */
+-				const RGB<float> lutGains = (gains * i / div).min(gammaTableSize - 1);
+-				red[i] = gammaTable_[static_cast<unsigned int>(lutGains.r())];
+-				green[i] = gammaTable_[static_cast<unsigned int>(lutGains.g())];
+-				blue[i] = gammaTable_[static_cast<unsigned int>(lutGains.b())];
++				const unsigned int rIdx = static_cast<unsigned int>(std::clamp(gains.r() * rLin / div, 0.0, maxGam));
++				const unsigned int gIdx = static_cast<unsigned int>(std::clamp(gains.g() * gLin / div, 0.0, maxGam));
++				const unsigned int bIdx = static_cast<unsigned int>(std::clamp(gains.b() * bLin / div, 0.0, maxGam));
++				red[i] = gammaTable_[rIdx];
++				green[i] = gammaTable_[gIdx];
++				blue[i] = gammaTable_[bIdx];
+ 			}
+ 		}
+ 	}
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -84,6 +84,12 @@
+ 		   DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap |
+ 		   DmaBufAllocator::DmaBufAllocatorFlag::UDmaBuf)
+ {
++	debayerParams_.combinedMatrix = Matrix<float, 3, 3>::identity();
++	debayerParams_.blackLevel = RGB<float>(0.0f);
++	debayerParams_.gamma = 0.5f;
++	debayerParams_.contrastExp = 1.0f;
++	debayerParams_.gains = RGB<float>(1.0f);
++
+ 	if (!dmaHeap_.isValid()) {
+ 		LOG(SoftwareIsp, Error) << "Failed to create DmaBufAllocator object";
+ 		return;

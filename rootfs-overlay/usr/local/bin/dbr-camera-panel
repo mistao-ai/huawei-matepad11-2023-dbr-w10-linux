@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""
+HUAWEI MatePad 11 (2023) DBR-W10 - Camera Helper (相机助手)
+Compact GTK4 + Libadwaita floating panel providing:
+  1. Rear camera (s5k3l6 + fp5510 VCM) manual focus presets & smooth touch slider
+  2. One-tap Front <-> Rear hot-swap for WeChat / QQ / Feishu / Tencent Meeting (/dev/video20)
+  3. Quick launch button for GNOME Camera (snapshot)
+"""
+
+import errno
+import fcntl
+import glob
+import json
+import os
+import queue
+import struct
+import subprocess
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+# Linux aarch64 V4L2 ioctl constants for struct v4l2_control { __u32 id; __s32 value; }
+VIDIOC_G_CTRL = 0xC008561B
+VIDIOC_S_CTRL = 0xC008561C
+V4L2_CID_FOCUS_ABSOLUTE = 0x009A090A
+
+FOCUS_MIN = 0
+FOCUS_MAX = 1023
+FOCUS_STEP = 25
+FOCUS_PRESETS = [
+    ("远景", 120),
+    ("常规", 260),
+    ("近景", 460),
+    ("微距", 720),
+]
+
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+OVERRIDE_PATH = os.path.join(RUNTIME_DIR, "dbr-vcam-video20-source")
+STATUS_PATH = os.path.join(RUNTIME_DIR, "dbr-vcam-status.json")
+
+CSS = b"""
+.cam-card {
+    background-color: alpha(@card_bg_color, 0.96);
+    border-radius: 14px;
+    padding: 12px 14px;
+    border: 1px solid alpha(@borders, 0.55);
+}
+.section-title {
+    font-weight: 700;
+    font-size: 14px;
+}
+.status-pill {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background-color: alpha(@accent_bg_color, 0.14);
+    color: @accent_color;
+}
+.status-pill-warn {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background-color: alpha(@warning_color, 0.16);
+    color: @warning_color;
+}
+.status-pill-live {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background-color: alpha(@success_color, 0.16);
+    color: @success_color;
+}
+.preset-btn {
+    min-height: 38px;
+    font-weight: 600;
+    border-radius: 10px;
+}
+.lens-btn {
+    min-height: 42px;
+    font-weight: 600;
+    border-radius: 10px;
+}
+.step-btn {
+    min-width: 38px;
+    min-height: 38px;
+    font-weight: 700;
+    border-radius: 999px;
+}
+.hint-label {
+    font-size: 11.5px;
+    opacity: 0.72;
+}
+"""
+
+
+def find_fp5510_subdev():
+    for name_path in sorted(glob.glob("/sys/class/video4linux/v4l-subdev*/name")):
+        try:
+            name = open(name_path, "r", encoding="utf-8").read().strip()
+            if name.startswith("fp5510"):
+                dev_name = os.path.basename(os.path.dirname(name_path))
+                return f"/dev/{dev_name}"
+        except OSError:
+            continue
+    return None
+
+
+def v4l2_get_focus(dev_path):
+    fd = os.open(dev_path, os.O_RDWR)
+    try:
+        buf = bytearray(struct.pack("<Ii", V4L2_CID_FOCUS_ABSOLUTE, 0))
+        fcntl.ioctl(fd, VIDIOC_G_CTRL, buf)
+        _, val = struct.unpack("<Ii", buf)
+        return val
+    finally:
+        os.close(fd)
+
+
+def v4l2_set_focus(dev_path, value):
+    value = max(FOCUS_MIN, min(FOCUS_MAX, int(value)))
+    fd = os.open(dev_path, os.O_RDWR)
+    try:
+        buf = bytearray(struct.pack("<Ii", V4L2_CID_FOCUS_ABSOLUTE, value))
+        fcntl.ioctl(fd, VIDIOC_S_CTRL, buf)
+        _, actual = struct.unpack("<Ii", buf)
+        return actual
+    finally:
+        os.close(fd)
+
+
+def read_video20_source():
+    try:
+        val = open(OVERRIDE_PATH, "r", encoding="utf-8").read().strip().lower()
+        if val in ("front", "rear"):
+            return val
+    except OSError:
+        pass
+    return "front"
+
+
+def write_video20_source(lens):
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    tmp = OVERRIDE_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(f"{lens}\n")
+    os.replace(tmp, OVERRIDE_PATH)
+    # Prompt dbr-vcam-relay immediately (best-effort; watcher also polls every 0.3s)
+    subprocess.Popen(
+        ["systemctl", "--user", "kill", "-s", "USR1", "dbr-vcam-relay.service"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def read_relay_status():
+    try:
+        with open(STATUS_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def preset_name_for_value(val):
+    for label, pval in FOCUS_PRESETS:
+        if abs(val - pval) <= 15:
+            return label
+    return None
+
+
+class FocusWorker(threading.Thread):
+    """Background worker that coalesces slider updates and applies fp5510 focus without blocking UI."""
+
+    def __init__(self, on_result):
+        super().__init__(daemon=True)
+        self._q = queue.Queue()
+        self._on_result = on_result
+        self._dev = find_fp5510_subdev()
+        self._stop = False
+
+    def submit(self, value):
+        self._q.put(int(value))
+
+    def stop(self):
+        self._stop = True
+        self._q.put(None)
+
+    def run(self):
+        while not self._stop:
+            val = self._q.get()
+            if val is None or self._stop:
+                break
+            # Coalesce rapid slider drags -> only apply the newest requested value
+            while True:
+                try:
+                    nxt = self._q.get_nowait()
+                    if nxt is None:
+                        self._stop = True
+                        break
+                    val = nxt
+                except queue.Empty:
+                    break
+            if self._stop:
+                break
+
+            if not self._dev or not os.path.exists(self._dev):
+                self._dev = find_fp5510_subdev()
+            if not self._dev:
+                GLib.idle_add(self._on_result, False, val, "未检测到后置对焦马达")
+                continue
+
+            try:
+                actual = v4l2_set_focus(self._dev, val)
+                GLib.idle_add(self._on_result, True, actual, None)
+            except OSError as e:
+                if e.errno in (errno.ETIMEDOUT, errno.EIO, errno.ENXIO, errno.EAGAIN):
+                    GLib.idle_add(self._on_result, False, val, "请先开启后置摄像头预览")
+                else:
+                    GLib.idle_add(self._on_result, False, val, f"调焦失败 ({e.strerror})")
+
+
+class CameraPanelWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="相机助手")
+        self.set_default_size(396, 336)
+        self.set_size_request(360, 300)
+
+        self._updating_scale = False
+        self._updating_lens = False
+        self._preset_buttons = {}
+
+        # Read initial focus position if available (non-blocking quick read)
+        initial_focus = 260
+        subdev = find_fp5510_subdev()
+        if subdev:
+            try:
+                initial_focus = v4l2_get_focus(subdev)
+            except OSError:
+                pass
+
+        self._worker = FocusWorker(self._on_focus_result)
+        self._worker.start()
+
+        # Layout
+        toolbar_view = Adw.ToolbarView()
+        self.set_content(toolbar_view)
+
+        header = Adw.HeaderBar()
+        header.set_title_widget(Adw.WindowTitle(title="相机助手", subtitle="MatePad 11 · DBR-W10"))
+
+        open_cam_btn = Gtk.Button()
+        open_cam_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        open_cam_box.append(Gtk.Image.new_from_icon_name("camera-photo-symbolic"))
+        open_cam_box.append(Gtk.Label(label="系统相机"))
+        open_cam_btn.set_child(open_cam_box)
+        open_cam_btn.set_tooltip_text("打开系统「相机」(GNOME Snapshot)")
+        open_cam_btn.connect("clicked", self._on_open_camera)
+        header.pack_start(open_cam_btn)
+
+        toolbar_view.add_top_bar(header)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.set_margin_top(10)
+        root.set_margin_bottom(12)
+        root.set_margin_start(14)
+        root.set_margin_end(14)
+        toolbar_view.set_content(root)
+
+        # --- Card 1: Rear Camera Manual Focus ---
+        focus_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        focus_card.add_css_class("cam-card")
+        root.append(focus_card)
+
+        focus_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        focus_title = Gtk.Label(label="后置对焦 (fp5510)", xalign=0)
+        focus_title.add_css_class("section-title")
+        focus_title.set_hexpand(True)
+        focus_head.append(focus_title)
+
+        self._focus_badge = Gtk.Label(label=f"焦距 {initial_focus}")
+        self._focus_badge.add_css_class("status-pill")
+        focus_head.append(self._focus_badge)
+        focus_card.append(focus_head)
+
+        preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        preset_row.set_homogeneous(True)
+        for label, val in FOCUS_PRESETS:
+            btn = Gtk.Button(label=label)
+            btn.add_css_class("preset-btn")
+            btn.set_tooltip_text(f"快速对焦至 {label} ({val})")
+            btn.connect("clicked", self._on_preset_clicked, val)
+            preset_row.append(btn)
+            self._preset_buttons[val] = btn
+        focus_card.append(preset_row)
+
+        slider_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        minus_btn = Gtk.Button(label="−")
+        minus_btn.add_css_class("step-btn")
+        minus_btn.set_tooltip_text(f"向远景微调 (-{FOCUS_STEP})")
+        minus_btn.connect("clicked", self._on_step_clicked, -FOCUS_STEP)
+        slider_row.append(minus_btn)
+
+        self._adj = Gtk.Adjustment(
+            value=initial_focus,
+            lower=FOCUS_MIN,
+            upper=FOCUS_MAX,
+            step_increment=1,
+            page_increment=FOCUS_STEP,
+        )
+        self._scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self._adj)
+        self._scale.set_hexpand(True)
+        self._scale.set_draw_value(False)
+        for _, pval in FOCUS_PRESETS:
+            self._scale.add_mark(pval, Gtk.PositionType.BOTTOM, None)
+        self._scale.connect("value-changed", self._on_scale_changed)
+        slider_row.append(self._scale)
+
+        plus_btn = Gtk.Button(label="+")
+        plus_btn.add_css_class("step-btn")
+        plus_btn.set_tooltip_text(f"向微距微调 (+{FOCUS_STEP})")
+        plus_btn.connect("clicked", self._on_step_clicked, FOCUS_STEP)
+        slider_row.append(plus_btn)
+        focus_card.append(slider_row)
+
+        self._update_preset_highlight(initial_focus)
+
+        # --- Card 2: WeChat / QQ / Feishu / Meeting Webcam Switcher ---
+        vcam_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        vcam_card.add_css_class("cam-card")
+        root.append(vcam_card)
+
+        vcam_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        vcam_title = Gtk.Label(label="微信 / 会议通话镜头", xalign=0)
+        vcam_title.add_css_class("section-title")
+        vcam_title.set_hexpand(True)
+        vcam_head.append(vcam_title)
+
+        self._vcam_badge = Gtk.Label(label="待机中")
+        self._vcam_badge.add_css_class("status-pill")
+        vcam_head.append(self._vcam_badge)
+        vcam_card.append(vcam_head)
+
+        lens_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lens_row.set_homogeneous(True)
+
+        self._front_btn = Gtk.ToggleButton()
+        fb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        fb.set_halign(Gtk.Align.CENTER)
+        fb.append(Gtk.Image.new_from_icon_name("avatar-default-symbolic"))
+        fb.append(Gtk.Label(label="前置（默认）"))
+        self._front_btn.set_child(fb)
+        self._front_btn.add_css_class("lens-btn")
+        self._front_btn.connect("toggled", self._on_lens_toggled, "front")
+        lens_row.append(self._front_btn)
+
+        self._rear_btn = Gtk.ToggleButton()
+        rb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        rb.set_halign(Gtk.Align.CENTER)
+        rb.append(Gtk.Image.new_from_icon_name("camera-photo-symbolic"))
+        rb.append(Gtk.Label(label="后置摄像头"))
+        self._rear_btn.set_child(rb)
+        self._rear_btn.add_css_class("lens-btn")
+        self._rear_btn.set_group(self._front_btn)
+        self._rear_btn.connect("toggled", self._on_lens_toggled, "rear")
+        lens_row.append(self._rear_btn)
+        vcam_card.append(lens_row)
+
+        self._vcam_detail = Gtk.Label(
+            label="支持微信 / QQ / 飞书 / 腾讯会议通话中随时热切换",
+            xalign=0,
+            wrap=True,
+        )
+        self._vcam_detail.add_css_class("hint-label")
+        vcam_card.append(self._vcam_detail)
+
+        # Footer tip
+        tip = Gtk.Label(
+            label="提示：右键或长按标题栏勾选「总在最前」，可悬浮置顶随时调焦与切镜头",
+            xalign=0.5,
+            wrap=True,
+        )
+        tip.add_css_class("hint-label")
+        root.append(tip)
+
+        # Initialize lens toggle state & start 1s status poll
+        self._sync_lens_buttons(read_video20_source())
+        self._poll_vcam_status()
+        self._poll_id = GLib.timeout_add(1000, self._poll_vcam_status)
+
+        self.connect("close-request", self._on_close)
+
+    def _set_badge_style(self, label_widget, kind):
+        for cls in ("status-pill", "status-pill-warn", "status-pill-live"):
+            label_widget.remove_css_class(cls)
+        label_widget.add_css_class(kind)
+
+    def _update_preset_highlight(self, val):
+        for pval, btn in self._preset_buttons.items():
+            if abs(val - pval) <= 15:
+                btn.add_css_class("suggested-action")
+            else:
+                btn.remove_css_class("suggested-action")
+
+    def _apply_focus(self, val):
+        val = max(FOCUS_MIN, min(FOCUS_MAX, int(round(val))))
+        self._updating_scale = True
+        self._adj.set_value(val)
+        self._updating_scale = False
+        self._update_preset_highlight(val)
+        self._worker.submit(val)
+
+    def _on_preset_clicked(self, _btn, val):
+        self._apply_focus(val)
+
+    def _on_step_clicked(self, _btn, delta):
+        self._apply_focus(self._adj.get_value() + delta)
+
+    def _on_scale_changed(self, scale):
+        if self._updating_scale:
+            return
+        val = int(round(scale.get_value()))
+        self._update_preset_highlight(val)
+        self._worker.submit(val)
+
+    def _on_focus_result(self, ok, val, err_msg):
+        if ok:
+            pname = preset_name_for_value(val)
+            txt = f"已对焦 {val} · {pname}" if pname else f"已对焦 {val}"
+            self._focus_badge.set_label(txt)
+            self._set_badge_style(self._focus_badge, "status-pill-live")
+        else:
+            self._focus_badge.set_label(err_msg or "请先开启后置预览")
+            self._set_badge_style(self._focus_badge, "status-pill-warn")
+        return False
+
+    def _sync_lens_buttons(self, lens):
+        self._updating_lens = True
+        if lens == "rear":
+            self._rear_btn.set_active(True)
+            self._rear_btn.add_css_class("suggested-action")
+            self._front_btn.remove_css_class("suggested-action")
+        else:
+            self._front_btn.set_active(True)
+            self._front_btn.add_css_class("suggested-action")
+            self._rear_btn.remove_css_class("suggested-action")
+        self._updating_lens = False
+
+    def _on_lens_toggled(self, btn, lens):
+        if self._updating_lens or not btn.get_active():
+            return
+        try:
+            write_video20_source(lens)
+            self._sync_lens_buttons(lens)
+            self._poll_vcam_status()
+        except OSError as e:
+            self._vcam_detail.set_label(f"切换镜头失败：{e}")
+
+    def _poll_vcam_status(self):
+        cur_src = read_video20_source()
+        if (cur_src == "rear" and not self._rear_btn.get_active()) or (
+            cur_src == "front" and not self._front_btn.get_active()
+        ):
+            self._sync_lens_buttons(cur_src)
+
+        st = read_relay_status()
+        if not st:
+            self._vcam_badge.set_label("服务未运行")
+            self._set_badge_style(self._vcam_badge, "status-pill-warn")
+            self._vcam_detail.set_label("未检测到 dbr-vcam-relay 状态文件")
+            return True
+
+        streaming = bool(st.get("streaming"))
+        active_lens = st.get("active_lens")
+        active_dev = st.get("active_dev")
+        fps = st.get("fps", 0.0)
+        lens_cn = "后置" if (active_lens or cur_src) == "rear" else "前置"
+
+        if streaming:
+            fps_txt = f" {fps:.0f} fps" if fps >= 1.0 else ""
+            self._vcam_badge.set_label(f"通话中 · {lens_cn}{fps_txt}")
+            self._set_badge_style(self._vcam_badge, "status-pill-live")
+            if active_dev == "/dev/video21":
+                self._vcam_detail.set_label("应用正在直接调用后置虚拟摄像头 (/dev/video21)")
+            else:
+                self._vcam_detail.set_label(f"当前输出：{lens_cn}摄像头（点击上方按钮可实时热切换）")
+        else:
+            self._vcam_badge.set_label(f"待机 · 默认{lens_cn}")
+            self._set_badge_style(self._vcam_badge, "status-pill")
+            self._vcam_detail.set_label("空闲 0% 占用 · 微信/QQ/飞书/腾讯会议发起视频将自动启用")
+        return True
+
+    def _on_open_camera(self, _btn):
+        subprocess.Popen(["snapshot"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _on_close(self, _win):
+        if self._poll_id:
+            GLib.source_remove(self._poll_id)
+            self._poll_id = 0
+        self._worker.stop()
+        return False
+
+
+class CameraPanelApp(Adw.Application):
+    def __init__(self):
+        super().__init__(
+            application_id="org.matepad.CameraPanel",
+            flags=Gio.ApplicationFlags.DEFAULT_FLAGS,
+        )
+        self._win = None
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+    def do_activate(self):
+        if not self._win:
+            self._win = CameraPanelWindow(self)
+        self._win.present()
+
+
+if __name__ == "__main__":
+    app = CameraPanelApp()
+    app.run(None)

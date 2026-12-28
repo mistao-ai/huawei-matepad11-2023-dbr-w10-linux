@@ -1,0 +1,23 @@
+--- a/drivers/media/i2c/s5k3l6_main.c
++++ b/drivers/media/i2c/s5k3l6_main.c
+@@ -15,6 +15,10 @@
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-fwnode.h>
++
++static int rotation = 180;
++module_param(rotation, int, 0444);
++MODULE_PARM_DESC(rotation, "Sensor rotation override in degrees (0/90/180/270, -1 = use DT)");
+ 
+ #define S5K3L6_MCLK_FREQ		(24 * HZ_PER_MHZ)
+ #define S5K3L6_DATA_LANES		2
+@@ -610,6 +614,9 @@
+ 	if (ret)
+ 		goto error_free_hdlr;
+ 
++	if (rotation >= 0)
++		props.rotation = rotation;
++
+ 	ret = v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &s5k3l6_ctrl_ops,
+ 					      &props);
+ 	if (ret)

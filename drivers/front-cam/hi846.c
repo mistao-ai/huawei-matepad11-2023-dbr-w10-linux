@@ -21,6 +21,10 @@
 
 #include "hi846_dbr_regs.h"
 
+static int rotation = 0;
+module_param(rotation, int, 0444);
+MODULE_PARM_DESC(rotation, "Sensor rotation override in degrees (0/90/180/270, -1 = use DT)");
+
 #define HI846_MEDIA_BUS_FORMAT		MEDIA_BUS_FMT_SGBRG10_1X10
 #define HI846_REG_FLL			0x0006
 #define HI846_FLL_MAX			0xffff
@@ -393,6 +397,9 @@ static int hi846_init_controls(struct hi846 *hi846)
 	ret = v4l2_fwnode_device_parse(&client->dev, &props);
 	if (ret)
 		goto err;
+
+	if (rotation >= 0)
+		props.rotation = rotation;
 	ret = v4l2_ctrl_new_fwnode_properties(hdl, &hi846_ctrl_ops, &props);
 	if (ret)
 		goto err;
