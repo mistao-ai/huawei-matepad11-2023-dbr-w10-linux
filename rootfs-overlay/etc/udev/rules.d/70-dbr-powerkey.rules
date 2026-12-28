@@ -1,0 +1,4 @@
+# Grant active desktop session user read access to hardware power key only
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="pm8941_pwrkey", GROUP="input", MODE="0660", TAG+="uaccess"
+# Grant video group write access to RT4539 backlight for anti-glitch DPMS wake masking
+ACTION=="add|change", SUBSYSTEM=="backlight", KERNEL=="rt4539-backlight", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness"

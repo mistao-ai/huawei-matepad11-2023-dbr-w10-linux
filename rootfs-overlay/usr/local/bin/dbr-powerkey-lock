@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+"""
+HUAWEI MatePad 11 (2023) DBR-W10 - Hardware Power Key Lock / Screen-Blank Daemon
+Replaces broken s2idle suspend on short Power-key press with native tablet UX:
+  - Short press (< 1.2s) while screen is ON:  Lock screen + mute backlight + DPMS off
+  - Short press (< 1.2s) while screen is OFF: DPMS on while keeping RT4539 backlight muted
+                                              during NT36523 dual-DSI sync (~1.1s), then
+                                              smoothly fade backlight on (zero garbled flash!)
+  - Long press (>= 1.2s):                     Wake screen + open GNOME Shutdown dialog
+
+Event-driven (GLib MainLoop + evdev + Gio.DBus): 0% idle CPU, zero polling.
+"""
+
+import glob
+import os
+import signal
+import struct
+import sys
+import time
+
+from gi.repository import Gio, GLib
+
+# Linux 64-bit (aarch64) struct input_event: tv_sec(q), tv_usec(q), type(H), code(H), value(i)
+EVENT_FMT = "<qqHHi"
+EVENT_SIZE = struct.calcsize(EVENT_FMT)  # 24 bytes
+EV_KEY = 0x01
+KEY_POWER = 116
+
+TARGET_DEVICE_NAME = "pm8941_pwrkey"
+BACKLIGHT_NAME = "rt4539-backlight"
+BACKLIGHT_PATH = f"/sys/class/backlight/{BACKLIGHT_NAME}/brightness"
+BACKLIGHT_MAX_PATH = f"/sys/class/backlight/{BACKLIGHT_NAME}/max_brightness"
+DEFAULT_BRIGHTNESS = 1600
+MIN_RESTORE_BRIGHTNESS = 350
+
+LONG_PRESS_MS = 1200
+WAKE_GRACE_SEC = 0.90  # Avoid re-blanking if Mutter woke screen on Key-Down of the same press
+TOGGLE_COOLDOWN_SEC = 0.50
+# Hold backlight dark while NT36523 dual-DSI panel initializes & first clean frame scans out
+WAKE_MUTE_MS = int(os.environ.get("DBR_WAKE_MUTE_MS", "1600"))
+
+MUTTER_BUS = "org.gnome.Mutter.DisplayConfig"
+MUTTER_PATH = "/org/gnome/Mutter/DisplayConfig"
+MUTTER_IFACE = "org.gnome.Mutter.DisplayConfig"
+
+SCREENSAVER_BUS = "org.gnome.ScreenSaver"
+SCREENSAVER_PATH = "/org/gnome/ScreenSaver"
+SCREENSAVER_IFACE = "org.gnome.ScreenSaver"
+
+SESSION_BUS = "org.gnome.SessionManager"
+SESSION_PATH = "/org/gnome/SessionManager"
+SESSION_IFACE = "org.gnome.SessionManager"
+
+LOGIND_BUS = "org.freedesktop.login1"
+LOGIND_SESSION_PATH = "/org/freedesktop/login1/session/auto"
+LOGIND_SESSION_IFACE = "org.freedesktop.login1.Session"
+
+POWER_SAVE_ON = 0
+POWER_SAVE_OFF = 3  # META_POWER_SAVE_OFF (DRM DPMS Off / DSI panel off)
+
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+BRIGHTNESS_STATE_FILE = os.path.join(RUNTIME_DIR, "dbr-powerkey-brightness")
+
+
+def log(msg):
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}] dbr-powerkey-lock: {msg}", flush=True)
+
+
+def find_powerkey_event_device():
+    for name_file in sorted(glob.glob("/sys/class/input/event*/device/name")):
+        try:
+            name = open(name_file, "r", encoding="utf-8").read().strip()
+            if name == TARGET_DEVICE_NAME:
+                ev = os.path.basename(os.path.dirname(os.path.dirname(name_file)))
+                return f"/dev/input/{ev}"
+        except OSError:
+            continue
+    return None
+
+
+def read_sysfs_int(path, default=0):
+    try:
+        return int(open(path, "r", encoding="utf-8").read().strip())
+    except Exception:
+        return default
+
+
+def load_saved_brightness():
+    cur = read_sysfs_int(BACKLIGHT_PATH, 0)
+    if cur >= MIN_RESTORE_BRIGHTNESS:
+        return cur
+    try:
+        val = int(open(BRIGHTNESS_STATE_FILE, "r", encoding="utf-8").read().strip())
+        if val >= MIN_RESTORE_BRIGHTNESS:
+            return val
+    except Exception:
+        pass
+    return DEFAULT_BRIGHTNESS
+
+
+def persist_saved_brightness(val):
+    if val < MIN_RESTORE_BRIGHTNESS:
+        return
+    try:
+        with open(BRIGHTNESS_STATE_FILE, "w", encoding="utf-8") as f:
+            f.write(f"{int(val)}\n")
+    except OSError:
+        pass
+
+
+class PowerKeyLockDaemon:
+    def __init__(self, dry_run=False):
+        self.dry_run = dry_run
+        self.loop = GLib.MainLoop()
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        try:
+            self.sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except Exception:
+            self.sys_bus = None
+        self.ev_fd = None
+        self.io_watch_id = 0
+
+        self.power_save_mode = POWER_SAVE_ON
+        self.last_woke_ts = 0.0
+        self.last_blank_ts = 0.0
+        self.last_action_ts = 0.0
+
+        self.max_brightness = read_sysfs_int(BACKLIGHT_MAX_PATH, 3932)
+        self.saved_brightness = load_saved_brightness()
+        self.backlight_muted = False
+
+        self.pressed = False
+        self.press_ts = 0.0
+        self.was_off_on_press = False
+        self.long_press_triggered = False
+        self.long_press_timer_id = 0
+        self.pending_timers = []
+
+        self._subscribe_mutter()
+        self._query_power_save_mode()
+
+    def _subscribe_mutter(self):
+        self.bus.signal_subscribe(
+            MUTTER_BUS,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            MUTTER_PATH,
+            MUTTER_IFACE,
+            Gio.DBusSignalFlags.NONE,
+            self._on_mutter_props_changed,
+        )
+
+    def _find_seat0_session_path(self):
+        if self.sys_bus is None:
+            return None
+        try:
+            res = self.sys_bus.call_sync(
+                LOGIND_BUS,
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "ListSessions",
+                None,
+                GLib.VariantType("(a(susso))"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            uid = os.getuid()
+            for _sid, suid, _user, seat, path in res.unpack()[0]:
+                if suid == uid and seat == "seat0":
+                    return path
+        except Exception:
+            pass
+        return None
+
+    def _set_backlight(self, level):
+        level = max(0, min(self.max_brightness, int(level)))
+        if self.dry_run:
+            log(f"[DRY-RUN] would set {BACKLIGHT_NAME} brightness = {level}")
+            self.backlight_muted = (level == 0)
+            return True
+        # Fast path: direct sysfs write (<0.1ms, enabled by 70-dbr-powerkey.rules for video group)
+        try:
+            with open(BACKLIGHT_PATH, "w", encoding="utf-8") as f:
+                f.write(f"{level}\n")
+            self.backlight_muted = (level == 0)
+            return True
+        except OSError:
+            pass
+        # Fallback: logind active seat0 session SetBrightness
+        if self.sys_bus is None:
+            return False
+        sess_path = self._find_seat0_session_path() or LOGIND_SESSION_PATH
+        try:
+            self.sys_bus.call_sync(
+                LOGIND_BUS,
+                sess_path,
+                LOGIND_SESSION_IFACE,
+                "SetBrightness",
+                GLib.Variant("(ssu)", ("backlight", BACKLIGHT_NAME, level)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            self.backlight_muted = (level == 0)
+            return True
+        except Exception as e:
+            log(f"WARN SetBrightness({level}) failed: {e}")
+            return False
+
+    def _capture_brightness(self):
+        cur = read_sysfs_int(BACKLIGHT_PATH, 0)
+        if cur >= MIN_RESTORE_BRIGHTNESS:
+            self.saved_brightness = cur
+            persist_saved_brightness(cur)
+
+    def _schedule(self, delay_ms, fn):
+        holder = [0]
+
+        def wrapped():
+            tid = holder[0]
+            if tid in self.pending_timers:
+                self.pending_timers.remove(tid)
+            fn()
+            return False
+
+        tid = GLib.timeout_add(delay_ms, wrapped)
+        holder[0] = tid
+        self.pending_timers.append(tid)
+
+    def _cancel_pending_timers(self):
+        for tid in self.pending_timers:
+            GLib.source_remove(tid)
+        self.pending_timers.clear()
+
+    def _schedule_smooth_backlight_restore(self):
+        """Hold backlight dark during NT36523 dual-DSI sync, then smoothly ramp brightness back."""
+        target = max(MIN_RESTORE_BRIGHTNESS, self.saved_brightness)
+        self._set_backlight(0)
+        # Re-assert 0 briefly in case drm_panel_enable or gsd-power nudges brightness early
+        for hold_ms in (60, 180, 350, 600, 900, 1250):
+            if hold_ms < WAKE_MUTE_MS:
+                self._schedule(
+                    hold_ms,
+                    lambda: self._set_backlight(0) if self.power_save_mode == POWER_SAVE_ON else None,
+                )
+        # Smooth 5-step fade-in once panel has synced clean frames
+        steps = [0.20, 0.40, 0.65, 0.85, 1.00]
+        for idx, frac in enumerate(steps):
+            val = max(1, int(round(target * frac)))
+            self._schedule(
+                WAKE_MUTE_MS + idx * 28,
+                lambda v=val: self._set_backlight(v) if self.power_save_mode == POWER_SAVE_ON else None,
+            )
+
+    def _on_mutter_props_changed(self, _conn, _sender, _path, _iface, _signal, params):
+        try:
+            _iface_name, changed, _invalidated = params.unpack()
+        except Exception:
+            return
+        if "PowerSaveMode" in changed:
+            new_mode = int(changed["PowerSaveMode"])
+            old_mode = self.power_save_mode
+            self.power_save_mode = new_mode
+            now = time.monotonic()
+            if old_mode != POWER_SAVE_ON and new_mode == POWER_SAVE_ON:
+                self.last_woke_ts = now
+                # Even if keyboard/mouse/touch woke Mutter directly, mask NT36523 wake glitch
+                if self.backlight_muted or (now - self.last_blank_ts) >= 0.3:
+                    self._cancel_pending_timers()
+                    self._schedule_smooth_backlight_restore()
+            elif old_mode == POWER_SAVE_ON and new_mode != POWER_SAVE_ON:
+                self.last_blank_ts = now
+            log(f"Mutter PowerSaveMode changed: {old_mode} -> {new_mode}")
+
+    def _query_power_save_mode(self):
+        try:
+            res = self.bus.call_sync(
+                MUTTER_BUS,
+                MUTTER_PATH,
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                GLib.Variant("(ss)", (MUTTER_IFACE, "PowerSaveMode")),
+                GLib.VariantType("(v)"),
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            mode = int(res.unpack()[0])
+            self.power_save_mode = mode
+            return mode
+        except Exception as e:
+            log(f"WARN query PowerSaveMode failed: {e}")
+            return self.power_save_mode
+
+    def _set_power_save_mode(self, mode):
+        if self.dry_run:
+            log(f"[DRY-RUN] would set PowerSaveMode = {mode}")
+            return True
+        try:
+            self.bus.call_sync(
+                MUTTER_BUS,
+                MUTTER_PATH,
+                "org.freedesktop.DBus.Properties",
+                "Set",
+                GLib.Variant("(ssv)", (MUTTER_IFACE, "PowerSaveMode", GLib.Variant("i", int(mode)))),
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+            return True
+        except Exception as e:
+            log(f"WARN set PowerSaveMode({mode}) failed: {e}")
+            return False
+
+    def _lock_screen(self):
+        if self.dry_run:
+            log("[DRY-RUN] would call org.gnome.ScreenSaver.Lock()")
+            return
+        try:
+            self.bus.call(
+                SCREENSAVER_BUS,
+                SCREENSAVER_PATH,
+                SCREENSAVER_IFACE,
+                "Lock",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+                None,
+            )
+        except Exception as e:
+            log(f"WARN ScreenSaver.Lock() failed: {e}")
+
+    def _open_shutdown_dialog(self):
+        if self.dry_run:
+            log("[DRY-RUN] would call org.gnome.SessionManager.Shutdown()")
+            return
+        try:
+            self.bus.call(
+                SESSION_BUS,
+                SESSION_PATH,
+                SESSION_IFACE,
+                "Shutdown",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+                None,
+            )
+        except Exception as e:
+            log(f"WARN SessionManager.Shutdown() failed: {e}")
+
+    def _do_lock_and_blank(self):
+        self._cancel_pending_timers()
+        self._capture_brightness()
+        log(f"Short press (screen ON, bl={self.saved_brightness}) -> Lock screen + mute backlight + DPMS OFF")
+        self._lock_screen()
+
+        def step_mute_and_blank():
+            if self.pressed:
+                return
+            self._set_backlight(0)
+            self._schedule(60, lambda: self._set_power_save_mode(POWER_SAVE_OFF) if not self.pressed else None)
+
+        def step_verify_blank():
+            if not self.pressed and self._query_power_save_mode() == POWER_SAVE_ON:
+                self._set_backlight(0)
+                self._set_power_save_mode(POWER_SAVE_OFF)
+
+        self._schedule(340, step_mute_and_blank)
+        self._schedule(850, step_verify_blank)
+
+    def _do_wake_screen(self):
+        self._cancel_pending_timers()
+        log(f"Short press (screen OFF) -> DPMS ON with {WAKE_MUTE_MS}ms NT36523 anti-glitch backlight mask")
+        self._set_backlight(0)
+        self._set_power_save_mode(POWER_SAVE_ON)
+        self._schedule_smooth_backlight_restore()
+
+    def _on_long_press_timeout(self):
+        self.long_press_timer_id = 0
+        if not self.pressed:
+            return False
+        self.long_press_triggered = True
+        self._cancel_pending_timers()
+        log("Long press (>=1.2s) -> wake screen + open GNOME Shutdown dialog")
+        if self._query_power_save_mode() != POWER_SAVE_ON:
+            self._do_wake_screen()
+            self._schedule(WAKE_MUTE_MS + 150, self._open_shutdown_dialog)
+        else:
+            if self.backlight_muted:
+                self._set_backlight(self.saved_brightness)
+            self._schedule(120, self._open_shutdown_dialog)
+        return False
+
+    def _handle_key_power(self, value):
+        now = time.monotonic()
+        if value == 1:  # Key Down
+            self.pressed = True
+            self.press_ts = now
+            self.long_press_triggered = False
+            cur_mode = self._query_power_save_mode()
+            self.was_off_on_press = (cur_mode != POWER_SAVE_ON) or ((now - self.last_woke_ts) < WAKE_GRACE_SEC)
+            if self.was_off_on_press:
+                # Immediately keep backlight dark before Mutter/DSI finishes waking
+                self._set_backlight(0)
+            if self.long_press_timer_id:
+                GLib.source_remove(self.long_press_timer_id)
+            self.long_press_timer_id = GLib.timeout_add(LONG_PRESS_MS, self._on_long_press_timeout)
+        elif value == 0:  # Key Up
+            was_pressed = self.pressed
+            self.pressed = False
+            if self.long_press_timer_id:
+                GLib.source_remove(self.long_press_timer_id)
+                self.long_press_timer_id = 0
+            if not was_pressed or self.long_press_triggered:
+                return
+            if (now - self.last_action_ts) < TOGGLE_COOLDOWN_SEC:
+                return
+            self.last_action_ts = now
+            woke_during_press = (now - self.last_woke_ts) < WAKE_GRACE_SEC
+            if self.was_off_on_press or woke_during_press:
+                self._do_wake_screen()
+            else:
+                self._do_lock_and_blank()
+
+    def _on_evdev_readable(self, _fd, condition):
+        if condition & (GLib.IOCondition.ERR | GLib.IOCondition.HUP | GLib.IOCondition.NVAL):
+            log("Input device closed/error; exiting for systemd restart")
+            self.loop.quit()
+            return False
+        try:
+            data = os.read(self.ev_fd, EVENT_SIZE * 16)
+        except BlockingIOError:
+            return True
+        except OSError as e:
+            log(f"Input read error: {e}")
+            self.loop.quit()
+            return False
+
+        for off in range(0, len(data) - EVENT_SIZE + 1, EVENT_SIZE):
+            _sec, _usec, ev_type, code, value = struct.unpack_from(EVENT_FMT, data, off)
+            if ev_type == EV_KEY and code == KEY_POWER:
+                self._handle_key_power(value)
+        return True
+
+    def run(self):
+        dev = find_powerkey_event_device()
+        if not dev:
+            log(f"ERROR: input device '{TARGET_DEVICE_NAME}' not found")
+            sys.exit(1)
+
+        try:
+            self.ev_fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as e:
+            log(f"ERROR: cannot open {dev}: {e} (check 70-dbr-powerkey.rules / input group)")
+            sys.exit(1)
+
+        self.io_watch_id = GLib.io_add_watch(
+            self.ev_fd,
+            GLib.PRIORITY_DEFAULT,
+            GLib.IOCondition.IN | GLib.IOCondition.ERR | GLib.IOCondition.HUP,
+            self._on_evdev_readable,
+        )
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (self.loop.quit(), False)[1])
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: (self.loop.quit(), False)[1])
+
+        log(
+            f"Listening on {dev} ({TARGET_DEVICE_NAME}); "
+            f"initial PowerSaveMode={self.power_save_mode}, brightness={self.saved_brightness}, dry_run={self.dry_run}"
+        )
+        try:
+            self.loop.run()
+        finally:
+            self._cancel_pending_timers()
+            if self.backlight_muted and self.power_save_mode == POWER_SAVE_ON:
+                self._set_backlight(self.saved_brightness)
+            if self.long_press_timer_id:
+                GLib.source_remove(self.long_press_timer_id)
+            if self.io_watch_id:
+                GLib.source_remove(self.io_watch_id)
+            if self.ev_fd is not None:
+                try:
+                    os.close(self.ev_fd)
+                except OSError:
+                    pass
+            log("Exited cleanly")
+
+
+def main():
+    if "--status" in sys.argv:
+        dev = find_powerkey_event_device()
+        print(f"powerkey_device={dev}")
+        d = PowerKeyLockDaemon(dry_run=True)
+        print(f"mutter_power_save_mode={d._query_power_save_mode()}")
+        print(f"backlight={BACKLIGHT_NAME} cur={read_sysfs_int(BACKLIGHT_PATH, -1)}/{d.max_brightness}")
+        return
+    dry_run = "--dry-run" in sys.argv
+    PowerKeyLockDaemon(dry_run=dry_run).run()
+
+
+if __name__ == "__main__":
+    main()

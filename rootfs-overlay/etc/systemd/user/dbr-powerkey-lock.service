@@ -1,0 +1,12 @@
+[Unit]
+Description=HUAWEI MatePad 11 (2023) Power Key Short-Press Lock & DPMS Screen Toggle
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/dbr-powerkey-lock
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

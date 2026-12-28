@@ -1,9 +1,9 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""保持 HUAWEI M-Pencil 3 的厂商通知订阅。
+"""保持 HUAWEI M-Pencil（2 代 / 3 代通用）的厂商通知订阅。
 
-笔在连接后约 8 秒内如果没有看到厂商通知特征（UUID 0xfe42）的订阅，就以
-reason 0x13 主动断开。订阅建立后，空闲连接可以长期保持。
+华为手写笔在连接后约 8 秒内如果没有看到厂商通知特征（UUID 0xfe42）的订阅，
+会以 reason 0x13 主动断开；订阅建立后，空闲连接可以长期保持。
 
 GATT 对象路径在每次重连后都会变化，不同笔之间也各不相同，因此通过 BlueZ
 的对象管理器查找特征，避免写死路径。

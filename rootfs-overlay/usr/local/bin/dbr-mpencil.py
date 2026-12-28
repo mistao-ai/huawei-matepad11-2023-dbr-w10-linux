@@ -22,9 +22,13 @@ import dbus
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
-PEN_MAC_PATH = "/org/bluez/hci0/dev_14_51_20_B3_2D_3C"
-CHAR_HID_REPORT = PEN_MAC_PATH + "/service0017/char0018"
-CHAR_KEEPALIVE = PEN_MAC_PATH + "/service0037/char003a"
+# Dynamic BlueZ discovery for any Huawei M-Pencil 2nd/3rd Gen (no hardcoded MAC/hci).
+# Optional override: export DBR_PEN_MAC="AA:BB:CC:DD:EE:FF" (or full BlueZ object path).
+ENV_PEN_MAC = os.environ.get("DBR_PEN_MAC", "").strip()
+UUID_HID_SERVICE_PREFIX = "00001812"
+UUID_HID_REPORT_PREFIX = "00002a4d"
+UUID_VENDOR_SERVICE_PREFIX = "0000fe40"
+UUID_VENDOR_KEEPALIVE_PREFIX = "0000fe42"
 
 PROC_CMD = "/proc/dbr_pen_cmd"
 PROC_FRAME = "/proc/dbr_pen_frame"
@@ -408,26 +412,106 @@ class MPencilDaemon:
                     if self.pen_in_prox:
                         self._emit_frame_locked()
 
+    def _discover_pen_bluez(self, bus):
+        """Dynamically locate Huawei M-Pencil device & GATT notify characteristics via BlueZ ObjectManager."""
+        try:
+            om = dbus.Interface(bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
+            objects = om.GetManagedObjects()
+        except dbus.DBusException:
+            return None, False, False, set(), set()
+
+        override_mac = ENV_PEN_MAC.upper().replace("-", ":") if ENV_PEN_MAC else ""
+        candidates = []
+        for path, ifaces in objects.items():
+            dev = ifaces.get("org.bluez.Device1")
+            if not dev:
+                continue
+            addr = str(dev.get("Address", "")).upper()
+            name = str(dev.get("Name", "") or dev.get("Alias", "")).lower()
+            modalias = str(dev.get("Modalias", "")).lower()
+            uuids = [str(u).lower() for u in dev.get("UUIDs", [])]
+            connected = bool(dev.get("Connected", False))
+            resolved = bool(dev.get("ServicesResolved", False))
+
+            if override_mac:
+                matched = (addr == override_mac) or (str(path) == ENV_PEN_MAC)
+            else:
+                matched = (
+                    any(u.startswith(UUID_VENDOR_SERVICE_PREFIX) for u in uuids)
+                    or ("v12d1p10a5" in modalias)
+                    or ("m-pencil" in name)
+                )
+            if matched:
+                # Prefer connected & resolved devices
+                score = (2 if connected else 0) + (1 if resolved else 0)
+                candidates.append((score, str(path), connected, resolved))
+
+        if not candidates:
+            return None, False, False, set(), set()
+
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        _, dev_path, connected, resolved = candidates[0]
+
+        hid_services = set()
+        vendor_services = set()
+        prefix = dev_path + "/"
+        for path, ifaces in objects.items():
+            spath = str(path)
+            if not spath.startswith(prefix):
+                continue
+            svc = ifaces.get("org.bluez.GattService1")
+            if svc:
+                suuid = str(svc.get("UUID", "")).lower()
+                if suuid.startswith(UUID_HID_SERVICE_PREFIX):
+                    hid_services.add(spath)
+                elif suuid.startswith(UUID_VENDOR_SERVICE_PREFIX):
+                    vendor_services.add(spath)
+
+        hid_report_chars = set()
+        keepalive_chars = set()
+        for path, ifaces in objects.items():
+            cpath = str(path)
+            if not cpath.startswith(prefix):
+                continue
+            chr_i = ifaces.get("org.bluez.GattCharacteristic1")
+            if not chr_i:
+                continue
+            cuuid = str(chr_i.get("UUID", "")).lower()
+            flags = [str(f).lower() for f in chr_i.get("Flags", [])]
+            svc_path = str(chr_i.get("Service", ""))
+            if "notify" not in flags:
+                continue
+            if cuuid.startswith(UUID_HID_REPORT_PREFIX) and (not hid_services or svc_path in hid_services):
+                hid_report_chars.add(cpath)
+            elif cuuid.startswith(UUID_VENDOR_KEEPALIVE_PREFIX) and (not vendor_services or svc_path in vendor_services):
+                keepalive_chars.add(cpath)
+
+        return dev_path, connected, resolved, hid_report_chars, keepalive_chars
+
     def ble_worker(self):
         DBusGMainLoop(set_as_default=True)
         bus = dbus.SystemBus()
         subscribed = set()
+        active_dev_path = [None]
+        hid_report_paths = [set()]
 
         def try_subscribe():
             nonlocal subscribed
-            try:
-                dev = bus.get_object("org.bluez", PEN_MAC_PATH)
-                props = dbus.Interface(dev, "org.freedesktop.DBus.Properties")
-                conn = bool(props.Get("org.bluez.Device1", "Connected"))
-                resolved = bool(props.Get("org.bluez.Device1", "ServicesResolved"))
-            except dbus.DBusException:
-                conn = False
-                resolved = False
+            dev_path, conn, resolved, hid_chars, ka_chars = self._discover_pen_bluez(bus)
+
+            if dev_path != active_dev_path[0]:
+                if dev_path:
+                    log("discovered M-Pencil device: %s" % dev_path)
+                active_dev_path[0] = dev_path
+                subscribed.clear()
+
+            if hid_chars:
+                hid_report_paths[0] = set(hid_chars)
 
             was_conn = self.bt_connected
-            self.bt_connected = conn
+            self.bt_connected = bool(conn)
             if conn and not was_conn:
-                log("M-Pencil connected")
+                log("M-Pencil connected (%s)" % dev_path)
                 send_ilitek_cmd("a6 01")
             elif not conn and was_conn:
                 log("M-Pencil disconnected")
@@ -437,7 +521,7 @@ class MPencilDaemon:
                 send_ilitek_cmd("a6 00")
 
             if conn and resolved:
-                for p in (CHAR_HID_REPORT, CHAR_KEEPALIVE):
+                for p in sorted(hid_chars | ka_chars):
                     if p in subscribed:
                         continue
                     try:
@@ -452,9 +536,9 @@ class MPencilDaemon:
             return not self.stop_evt.is_set()
 
         def on_props(iface, changed, inv, path=None):
-            if path == CHAR_HID_REPORT and "Value" in changed:
+            if path in hid_report_paths[0] and "Value" in changed:
                 self.on_ble_hid(bytes(int(b) for b in changed["Value"]))
-            elif path == PEN_MAC_PATH and ("Connected" in changed or "ServicesResolved" in changed):
+            elif iface == "org.bluez.Device1" and ("Connected" in changed or "ServicesResolved" in changed):
                 try_subscribe()
 
         bus.add_signal_receiver(
