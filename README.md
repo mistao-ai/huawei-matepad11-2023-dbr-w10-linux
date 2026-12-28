@@ -18,7 +18,7 @@
 2. **前置摄像头（SK Hynix `HI846` 8MP）与后置摄像头（`S5K3L6` 13MP + `FP5510`）全面打通**：攻克 `gpio153` EGPIO 前摄供电、修复 SM8250 `i2c-qcom-cci` 休眠后切换超时与 `qcom-camss` 停流卡死、修正横屏方向与后置 180° 倒置；基于原厂 5 色温 CCM + `libcamera 0.7.0` SoftISP 补丁根治暗部偏紫/强光偏粉/逆光偏绿。
 3. **微信 / QQ / 飞书 / 腾讯会议通用摄像头 +「相机助手」**：通过 `v4l2loopback` + 零空闲占用接力服务 `dbr-vcam-relay` 让第三方视频通话软件默认调用前置摄像头且支持通话中随时热切后置（自动正立）；配套顶栏托盘 `dbr-camera-tray` 与 GTK4 浮窗 `dbr-camera-panel` 提供后置 `fp5510` 四档预设及滑块手动调焦。
 4. **华为 M-Pencil 2 代完整体验（免改代码换笔通用）**：实现 240 Hz 压感与倾角输入、Wayland/Mutter 精准坐标系对齐、`dbr-mpencil.py` BlueZ 动态自动发现（无硬编码 MAC）、`ILITEK_TDDI` 触控防掉帧守护，以及基于 `CPS8601`（`i2c-3 0x41`）的**磁吸无线充电**。
-5. **电源键平板手感锁屏息屏 + 根治睡眠卡死（`v1.0.3` 新增）**：系统级禁用不稳定的 `s2idle` 挂起与看门狗误杀，`dbr-powerkey-lock` 接管硬件电源键实现短按秒锁屏灭屏 / 秒亮屏（并在 NT36523 双 DSI 唤醒同步期间遮蔽背光，消除开屏花屏）、长按唤出原生关机弹窗。
+5. **电源键平板手感锁屏息屏 + 根治睡眠卡死与开屏花屏（`v1.0.3` 新增）**：系统级禁用不稳定的 `s2idle` 挂起与看门狗误杀；通过 `91-dbr-mutter-noubwc.conf`（消除 UBWC 彩色马赛克）、`libdbr-no-dpms.so`（拦截 `gsd-power` 锁屏时拆断双 DSI 链路）与 `dbr-powerkey-lock`（直控 `RT4539` 硬件 `bl_power`）实现 `<10ms` 秒亮屏、零花屏/零半屏黑屏，并支持长按唤出原生关机弹窗。
 6. **四扬声器、USB-C OTG 与桌面细节打磨**：自编译四颗 `TFA9874` 功放驱动与 WirePlumber `S16LE` 调优、修复 USB Type-C Host OTG 与 CDC-NCM、移除不稳定的 670 MHz GPU 超频档、隐藏内置 UFS 原厂小分区、集成顶栏手动虚拟键盘开关。
 
 ---
@@ -147,11 +147,15 @@
 
 ---
 
-### 5. 电源键安全锁屏息屏与防睡眠卡死（`v1.0.3` 新增）
-- **根因**：GNOME 默认 `power-button-action = 'suspend'` 会触发 SM8250 `s2idle`；睡眠超过 3 分钟后唤醒会触发 `systemd` 3 分钟看门狗强杀 `systemd-logind`，导致 `gnome-shell` 永久丢失输入与显示代理并黑屏卡死，同时触发 `msm_dpu` `Failed to resume (-22)` 与 `q6asm-dai` 音频异常。
-- **方案**：系统级禁用 `s2idle`（`99-dbr-disable-suspend.conf` + `mask sleep/suspend/hibernate/hybrid-sleep.target`）并为 `systemd-logind/udevd/oomd` 加入 `WatchdogSec=0` 兜底；桌面用户服务 **`dbr-powerkey-lock`** 监听 `pm8941_pwrkey`：
-  - **短按（< 1.2s）**：亮屏时自动锁屏 + 熄灭背光 + DPMS 关屏；息屏时开启 DPMS 并在 `NT36523` 双 DSI 同步窗口（默认 `1.6s`，可通过 `DBR_WAKE_MUTE_MS` 调整）内保持 `RT4539` 背光为 0，随后平滑淡入点亮锁屏界面（彻底消除开屏短暂花屏）；
-  - **长按（≥ 1.2s）**：唤醒屏幕并弹起 GNOME 原生「关机 / 重启」弹窗。
+### 5. 电源键安全锁屏息屏、根治睡眠卡死与双 DSI 开屏花屏（`v1.0.3`）
+- **睡眠卡死根因**：GNOME 默认 `power-button-action = 'suspend'` 会触发 SM8250 `s2idle`；睡眠超 3 分钟唤醒后 `systemd` 看门狗强杀 `systemd-logind` 导致桌面失联黑屏，同时触发 `msm_dpu` `Failed to resume (-22)` 与 `q6asm-dai` 音频异常。
+- **开屏花屏 / 半屏黑屏根因**：
+  1. `gnome-shell` 默认启用高通 UBWC 压缩扫描（`modifier=0x500000000000001`）在双 Layer Mixer 上半屏引发彩色马赛克；通过 `/etc/environment.d/91-dbr-mutter-noubwc.conf`（`MUTTER_DEBUG_USE_KMS_MODIFIERS=0` + `FD_MESA_DEBUG=noubwc`）切回线性扫描输出（保留完整 `FD650` 硬件加速）彻底消除。
+  2. 主线 6.12 `msm_dpu` + `NT36523` 双 DSI 在反复 `DPMS OFF → ON` 通道重建时易发生两路错相或下半屏黑屏，且 `gsd-power` 会在桌面锁屏（`ActiveChanged(true)`）瞬间主动调用 `gsd_display_config_set_power_save_mode(proxy, 3)` 拆断双 DSI。
+- **终极零花屏方案**：
+  - 系统级禁用 `s2idle`（`99-dbr-disable-suspend.conf` + `mask sleep/suspend/hibernate/hybrid-sleep.target`）与 `WatchdogSec=0` 兜底；
+  - 15 行 `LD_PRELOAD` 拦截库 `drivers/no-dpms/dbr-no-dpms.c`（`/usr/local/lib/libdbr-no-dpms.so`，仅挂载给 `org.gnome.SettingsDaemon.Power.service`）拦截 `gsd-power` 的 `mode != 0` DPMS 关屏调用，不改系统包且升级不丢；
+  - 用户服务 **`dbr-powerkey-lock`** 监听 `pm8941_pwrkey` 并通过 `70-dbr-powerkey.rules` 授权的 `RT4539` 硬件 `bl_power`（`4 ↔ 0`）直接开关 LED 背光：**短按（< 1.2s）**秒锁屏关背光 / `<10ms` 秒亮屏，**长按（≥ 1.2s）**唤出原生关机弹窗，并接管锁屏 30 秒自动关背光与桌面空闲 10 分钟自动锁屏关背光。
 
 ---
 
@@ -177,10 +181,11 @@
 ├── dts/                              # 最终修复版设备树源码与 FIT 描述
 │   ├── fcam-memfix.dts
 │   └── dbr-w00-fcam-memfix.its
-├── drivers/                          # 自编译内核模块源码与补丁（GPL-2.0）
+├── drivers/                          # 自编译内核模块源码、补丁与用户态拦截库
 │   ├── pen-probe/                    # dbr_pen_probe.c (v4)
 │   ├── front-cam/                    # hi846.c + hi846_dbr_regs.h + fp5510.c
 │   ├── camera-fixes/                 # CAMSS/CCI/S5K3L6 内核补丁 + libcamera 0.7.0 SoftISP 补丁
+│   ├── no-dpms/                      # dbr-no-dpms.c + Makefile (拦截 gsd-power 双 DSI DPMS 关屏)
 │   └── tfa9874-fix/                  # dbr-tfa9874.c + dbr-tfa9874-tables.h
 ├── firmware/
 │   └── README.txt                    # 9008 Loader / ABL 放置说明（仓库不含闭源二进制）
@@ -191,6 +196,7 @@
 │   └── 99_edl_restore_harmonyos.sh
 └── rootfs-overlay/                   # 平板 Ubuntu 端自定义配置、服务与扩展
     ├── etc/
+    │   ├── environment.d/            # 90-dbr-libcamera-softisp.conf, 91-dbr-mutter-noubwc.conf
     │   ├── modules-load.d/           # dbr-hardware.conf, dbr-camera.conf, dbr-pen-probe.conf, 99-dbr-v4l2loopback.conf
     │   ├── modprobe.d/               # 99-dbr-stability.conf, 99-dbr-camera-rotation.conf, 99-dbr-v4l2loopback.conf
     │   ├── NetworkManager/
@@ -198,7 +204,7 @@
     │   │   ├── logind.conf.d/        # 99-dbr-powerkey.conf
     │   │   ├── sleep.conf.d/         # 99-dbr-disable-suspend.conf
     │   │   ├── system/               # 6 个硬件系统服务 + logind/udevd/oomd 防看门狗误杀 drop-in
-    │   │   └── user/                 # dbr-vcam-relay, dbr-camera-tray, dbr-powerkey-lock
+    │   │   └── user/                 # dbr-vcam-relay, dbr-camera-tray, dbr-powerkey-lock + gsd-power no-dpms drop-in
     │   ├── udev/rules.d/             # 70-dbr-powerkey.rules, 80-dbr-mpencil.rules, 99-dbr-dma-heap.rules, 99-dbr-v4l2loopback.rules, 99-hide-internal-ufs.rules
     │   └── wireplumber/wireplumber.conf.d/
     ├── usr/
@@ -276,16 +282,20 @@
    sudo chmod 755 /usr/local/bin/dbr-* /usr/local/bin/bt-pair-accessory.sh \
      /usr/local/bin/pen-link-keepalive.py /usr/local/sbin/dbr-usb-ncm.sh
 
+   # 本机编译安装 15 行防双 DSI 拆链拦截库 libdbr-no-dpms.so（耗时 < 1 秒）
+   make -C drivers/no-dpms && sudo make -C drivers/no-dpms install
+
    # 安装顶栏手动虚拟键盘扩展
    mkdir -p ~/.local/share/gnome-shell/extensions
    cp -a rootfs-overlay/gnome-extensions/osk-button@dbr-w10 ~/.local/share/gnome-shell/extensions/
    gnome-extensions enable osk-button@dbr-w10 || true
 
-   # 禁用不稳定的 s2idle 挂起（电源键短按由 dbr-powerkey-lock 负责安全锁屏息屏）
+   # 禁用不稳定的 s2idle 挂起，并由 dbr-powerkey-lock + RT4539 bl_power 接管安全息屏与自动锁屏
    sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
    gsettings set org.gnome.settings-daemon.plugins.power power-button-action 'nothing'
    gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing'
    gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-type 'nothing'
+   gsettings set org.gnome.desktop.session idle-delay 0
 
    # 刷新 udev / 桌面数据库，启用 6 个系统服务 + 3 个桌面用户服务
    sudo udevadm control --reload-rules && sudo udevadm trigger

@@ -52,6 +52,9 @@
    # 仅针对 Ubuntu 26.04 libcamera 0.7.0-1ubuntu2；其他版本请用 drivers/camera-fixes/libcamera-patch/ 源码编译
    sudo tar -xzf dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz -C /
 
+   # 编译安装防双 DSI DPMS 错相拦截库 libdbr-no-dpms.so
+   make -C drivers/no-dpms && sudo make -C drivers/no-dpms install
+
    # 合并 rootfs-overlay/etc 与 rootfs-overlay/usr 到根目录，确保可执行权限
    sudo cp -a rootfs-overlay/etc/. /etc/
    sudo cp -a rootfs-overlay/usr/. /usr/
@@ -62,11 +65,12 @@
    cp -a rootfs-overlay/gnome-extensions/osk-button@dbr-w10 ~/.local/share/gnome-shell/extensions/
    gnome-extensions enable osk-button@dbr-w10 || true
 
-   # 禁用不稳定的 s2idle 深度挂起（电源键短按改由 dbr-powerkey-lock 负责安全锁屏息屏）
+   # 禁用不稳定的 s2idle 深度挂起，由 dbr-powerkey-lock + RT4539 硬件 bl_power 接管安全锁屏息屏
    sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
    gsettings set org.gnome.settings-daemon.plugins.power power-button-action 'nothing'
    gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing'
    gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-type 'nothing'
+   gsettings set org.gnome.desktop.session idle-delay 0
 
    # 刷新规则并启用全部 6 个系统服务 + 3 个桌面用户服务
    sudo udevadm control --reload-rules && sudo udevadm trigger
@@ -87,4 +91,4 @@
    - `iw dev wlp1s0 get power_save` 显示 `Power save: off`；
    - `dmesg | grep -E 'HI846|dbr_pen_probe|tfa9874'` 确认前摄、触控/手写笔与功放全部加载正常；
    - `v4l2-ctl --list-devices` 可见 `MatePad Front Camera (/dev/video20)` 与 `MatePad Rear Camera (/dev/video21)`；
-   - `systemctl --user is-active dbr-vcam-relay.service dbr-camera-tray.service dbr-powerkey-lock.service` 均为 `active`，且 `systemctl is-enabled suspend.target` 显示 `masked`。
+   - `systemctl --user is-active dbr-vcam-relay.service dbr-camera-tray.service dbr-powerkey-lock.service` 均为 `active`，`systemctl is-enabled suspend.target` 显示 `masked`，且 `grep libdbr-no-dpms.so /proc/$(pgrep -x gsd-power)/maps` 有命中。
