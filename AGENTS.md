@@ -20,6 +20,8 @@
 6. **保护用户隐私**：测试摄像头如生成临时图片，核验后请立即删除；严禁在代码或配置中硬编码用户设备的蓝牙 MAC / Wi-Fi 密码 / 个人路径。
 7. **严禁读取或 `hexdump` `/sys/bus/nvmem/devices/qfprom0/nvmem`！**
    - 在 SM8250 上从偏移 `0x0` 顺序读取 `qfprom0/nvmem` 会触碰 TrustZone XPU 保护的安全熔丝内存区域，**立即触发 SoC 硬件硬重启**！查询芯片型号请只读 `/sys/devices/soc0/{soc_id,revision,machine}`。
+8. **严禁未经「只读长时遥测 + 单测 + ABI 校验」直接修改 PM8150B 充电/旁路驱动或盲写 PMIC 寄存器！**
+   - 任何涉及 `dby-chg` / PM8150B 供电路径的改动、参数调整或跨批次移植，**必须先阅读并严格执行 [`docs/DBR-W10_PM8150B旁路充电验证与开发记录.md`](docs/DBR-W10_PM8150B旁路充电验证与开发记录.md) 中的六阶段验证路径**（详见下文第 3 节），严禁跳步！
 
 ## 2. 一键复用部署流程（对齐 `v1.0.3` 整合版）
 
@@ -113,3 +115,19 @@
    - `systemctl --user is-active dbr-vcam-relay.service dbr-powerkey-lock.service` 均为 `active`，`systemctl is-enabled suspend.target` 显示 `masked`，且 `grep libdbr-no-dpms.so /proc/$(pgrep -x gsd-power)/maps` 与 `grep libdbr-stylus-cursor.so /proc/$(pgrep -x gnome-shell)/maps` 均有命中；
    - 若部署了旁路充电模块：`cat /sys/module/dby_chg/parameters/bypass_status` 显示 `ready=1` 且 `stopped=0x0`，`/sys/module/dby_chg/parameters/{bypass_enable,charge_limit_pct}` 权限为 `root:plugdev 0664`，且 `/lib/modules/6.12.0/backup-orig/dby-chg.ko` 备份完整；
    - `gnome-extensions info dbr-sysmon@dbr-w10` 与 `gnome-extensions info osk-button@dbr-w10` 均为 `ACTIVE` 且 `journalctl -b -t gnome-shell` 无扩展错误；若启用了 SLPI 传感器，`systemctl is-active dbr-hexagonrpcd.service dbr-sensor-proxy.service dbr-knuckle-screenshot.service` 均为 `active`。
+
+## 3. PMIC / 旁路充电修改强制验证路径（AI 助手严禁跳步）
+
+当用户要求修改、调试或向新批次/新内核移植 **PM8150B 硬件旁路供电 / 充电上限（`drivers/bypass-chg/`）** 时，**禁止直接改驱动编译加载**，必须逐阶段满足门禁后再推进（完整数据与细节见 [`docs/DBR-W10_PM8150B旁路充电验证与开发记录.md`](docs/DBR-W10_PM8150B旁路充电验证与开发记录.md)）：
+
+1. **阶段 1（只读基线盘点）**：只读核对 `dby-chg.ko` SHA-256、`/sys/class/power_supply/`、真实背光路径 `rt4539-backlight` 以及近几次启动的 `journalctl -k` `dby-chg` 寄存器日志（含拔线边缘 `chg_temp_mc = 377500` 满量程跳变特征）。
+2. **阶段 2（只读全周期遥测门禁）**：在未改动驱动上以 5 秒粒度采样并**落盘到持久化目录 `~/.cache/...`（禁止只放 `/tmp` 防重启丢失）**，实测覆盖「正常充电 → CV 尾流 → 自动 `0x1042=0x00` → 高负载旁路稳态」，**5 项门禁缺一不可**：
+   - `0x1042=0x00` 时 `0x1370`/`0x1344`/`0x1342`/`0x1366` 与 PD 9V 合约全部保持激活；
+   - 高负载下 `dby-fg/current_now` 在约 2 秒内回落并稳态维持在近似 `0 mA`（实测均值 `-2.40 mA`），不倒抽电池；
+   - 看门狗 `0x1643=0x01` 每 30 秒持续喂狗（`pets` 递增、`write_errors=0`）；
+   - PM8150B 芯片温度显著下降且无过温/写错；
+   - 已核实离线/拔线边缘特征并在状态机中严格以 `online` 门控。
+3. **阶段 3（纯状态机单测先行）**：策略变更留在 `dby-chg-core.h`；`CHG_USER_BYPASS` **绝不加入 `dby_chg_decide()` 喂狗掩码**；保证过温/过压/低电（`≤20% / <3.70V` 退出、`≥25% && ≥3.80V` 恢复）优先于旁路、限充带 `5%` 迟滞、保留 `30s` 冷却与 `12 次/小时` 预算；**必须先通过 `make -C drivers/bypass-chg test`（9/9 全绿，`-Werror`）**。
+4. **阶段 4（单模块 ABI / 符号体检）**：仅编译单个 `dby-chg.ko`（**严禁动 `reserved3`**），确认 0 警告、`vermagic` 与当前运行内核逐字节一致，且 `nm -u` 新增符号均存在于 `/proc/kallsyms`。
+5. **阶段 5（备份热替换 + 分阶段验收）**：必须先备份原版 `dby-chg.ko` 到 `/lib/modules/6.12.0/backup-orig/` 并确保 `rollback_bypass.sh` 就绪后再热重载；逐项验收 `bypass_status`、`plugdev 0664` 非 root 写入、非法值 `-EINVAL` 拒绝、真实 `0x1042: 01→00→01` 翻转、30s 冷却自动恢复及稳态低电流。
+6. **阶段 6（UI 真实硬件态闭环）**：桌面端必须按真实硬件态 `online==1 && enable_reg==00` 高亮（覆盖 `manual`/`limit`/`full`，避免仅看 `bypass_enable==1` 造成误判），并验证未换新版驱动时的优雅降级与实机截图。

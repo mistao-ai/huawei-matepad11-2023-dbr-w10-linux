@@ -21,7 +21,7 @@
 5. **电源键平板手感锁屏息屏 + 物理组合键截屏 + 根治睡眠卡死与开屏花屏**：系统级禁用不稳定的 `s2idle` 挂起与看门狗误杀；通过 `91-dbr-mutter-noubwc.conf`、`libdbr-no-dpms.so` 与 `dbr-powerkey-lock`（直控 `RT4539` 硬件 `bl_power`）实现 `<10ms` 秒亮屏、零花屏/零半屏黑屏，并支持长按关机弹窗与 **`开机键 + 音量-` 短按截屏**。
 6. **SLPI 自动旋转、无极丝滑自动亮度与指关节双击截屏**：纯 Python `dbr-sensor-proxy`（`net.hadess.SensorProxy`）补偿 `rotation=90` 屏幕偏移实现四向精准自动旋转，外接蓝牙鼠标时自动保持横屏/当前方向不回跳竖屏；控制中心亮度条左侧太阳图标一键切换 60 fps 无极平滑自动亮度；新增 **`dbr-knuckle-screenshot`**（融合 400 Hz LIS2DW12 Z 轴冲击与本地 `32×50` 电容触摸矩阵）实现鸿蒙同款**指关节双击截屏**（附校准工具 `dbr-knuckle-calibrate`）。
 7. **顶栏硬件监控扩展（`dbr-sysmon@dbr-w10`）、麦克风完整修复与虚拟键盘深度优化**：自研自适应浅/深色毛玻璃硬件监控面板（SM8250 大小核频率/温度折线、8 GB 内存分布、`wlp1s0` 实时网速折线、`dby-fg` 电池与 PD/PPS 实时功率、硬件旁路直供/限充快捷控制、集成紧凑版「相机助手」、Adreno 650 频率/温度、360° 刷新动画、两步防误触重启到 U-Boot/Fastboot，同时统一收紧顶栏右侧图标间距）；完成四扬声器 `TFA9874` + `ES7243E` 麦克风（`MultiMedia3` + `52-dbr-mic-s16.conf`）全链路调优；`scripts/patch_gjsosk.py` 为 GJS 屏幕键盘提供全量简体中文汉化、新增 **`68键紧凑布局 (65%)`**、修复自由拖动与长按连发定时器泄漏。
-8. **PM8150B 硬件旁路直供（Bypass Charging）与充电上限保护**：基于 `dby-chg` 扩展硬件充电路径关断能力（`drivers/bypass-chg/`），通过 `bypass_enable` 与 `charge_limit_pct`（`50%–95%` 含 `5%` 迟滞与 `≤20% / <3.70V` 低电兜底）在不掉 PD 9V 握手的前提下将 PM8150B 切换为系统直供（实测高负载下电池电流稳定在 `≈ -2.4 mA`、充电芯片降温 `18–22°C`）；配套 `71-dbr-bypass-chg.rules`（`plugdev` 组免 sudo 切换）、9 项宿主 C 单元测试、`install_bypass.sh` 自动原版备份与 `rollback_bypass.sh` 一键回滚。
+8. **PM8150B 硬件旁路直供（Bypass Charging）与充电上限保护**：基于 `dby-chg` 扩展硬件充电路径关断能力（[`drivers/bypass-chg/`](drivers/bypass-chg/)），在全流程 **968 组只读遥测实锤** 基础上（详见完整验证路径与开发记录 [`docs/DBR-W10_PM8150B旁路充电验证与开发记录.md`](docs/DBR-W10_PM8150B旁路充电验证与开发记录.md)），通过 `bypass_enable` 与 `charge_limit_pct`（`50%–95%` 含 `5%` 迟滞与 `≤20% / <3.70V` 低电兜底）在不掉 PD 9V 握手的前提下将 PM8150B 切换为系统直供（实测高负载下电池电流稳定在 `≈ -2.4 mA`、充电芯片降温 `18–22°C`）；配套 `71-dbr-bypass-chg.rules`（`plugdev` 组免 sudo 切换）、9 项宿主 C 单元测试、`install_bypass.sh` 自动原版备份与 `rollback_bypass.sh` 一键回滚。
 
 ---
 
@@ -177,8 +177,9 @@
 ├── README.md                         # 本说明文档
 ├── AGENTS.md                         # 给 AI 助手的自动化刷机与适配操作规范
 ├── LICENSE                           # GPL-2.0-only（内核模块/DTS）+ MIT（脚本/文档）
-├── docs/                             # 详细操作手册与历史排障归档
+├── docs/                             # 详细操作手册、硬件验证规范与历史排障归档
 │   ├── DBR-W10_刷机与备份操作手册.md
+│   ├── DBR-W10_PM8150B旁路充电验证与开发记录.md  # PM8150B 只读遥测实锤数据 + 六阶段强制验证路径
 │   └── DBR-W10_Ubuntu刷机与排障交接记录.md
 ├── tools/
 │   └── README.md                     # macOS / Linux 安装 bkerler/edl 与 platform-tools 指引
@@ -186,7 +187,7 @@
 │   ├── fcam-memfix.dts
 │   └── dbr-w00-fcam-memfix.its
 ├── drivers/                          # 自编译内核模块源码、补丁与用户态拦截库
-│   ├── bypass-chg/                   # PM8150B 硬件旁路直供与充电上限驱动（dby-chg.c / 单测 / 安装与回滚脚本）
+│   ├── bypass-chg/                   # PM8150B 硬件旁路直供与充电上限驱动（README / dby-chg.c / 单测 / 安装与回滚脚本）
 │   ├── pen-probe/                    # dbr_pen_probe.c (v4)
 │   ├── front-cam/                    # hi846.c + hi846_dbr_regs.h + fp5510.c
 │   ├── camera-fixes/                 # CAMSS/CCI/S5K3L6 内核补丁 + libcamera 0.7.0 SoftISP 补丁
@@ -334,6 +335,7 @@
      dbr-vcam-relay.service dbr-powerkey-lock.service
 
    # 可选：安装 PM8150B 硬件旁路直供与充电上限驱动（支持热替换、原版 dby-chg.ko 自动备份与一键回滚，严禁动 reserved3 分区）
+   # 动手修改或跨批次移植前请先阅读 docs/DBR-W10_PM8150B旁路充电验证与开发记录.md 与 drivers/bypass-chg/README.md
    # 仅需单模块编译 drivers/bypass-chg/dby-chg.ko（主机可执行 make -C drivers/bypass-chg test 跑 9 项状态机单测），随后运行：
    # ./drivers/bypass-chg/install_bypass.sh
    # 如需还原原版充电模块，随时执行：./drivers/bypass-chg/rollback_bypass.sh
