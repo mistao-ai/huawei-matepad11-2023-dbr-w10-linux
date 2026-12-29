@@ -36,7 +36,8 @@
 > 2023 款（`DBR-W10` / `DBR-W00`）刷入 2021 款解锁 ABL 后**无法直接启动原厂鸿蒙系统**（仅能进 Fastboot / 引导第三方 U-Boot）。本项目是通过 **9008 备份 → 解锁 ABL → `recovery` 分区部署 U-Boot（`misc` 置 `boot-recovery`，`boot` 保持原厂未动）→ `reserved3` 分区引导主线 Linux FIT 镜像** 的完整链路运行 Ubuntu。
 
 > [!NOTE]
-> **物理按键与进入 Fastboot 实测行为（DBR-W10）**
+> **物理按键与进入 9008 / Fastboot 实测手法（DBR-W10 · HarmonyOS 4.3 亲测）**
+> - **进入高通 9008 工程模式（首选无损手法）**：插好高通 9008 工程线 → 在原厂鸿蒙 4.3 系统点击**「重启」** → 在**屏幕熄灭的那一瞬间**按住工程线上的 **9008 短接按钮持续 6–10 秒** → 确认平板**保持黑屏不再亮屏**后再松手，即稳进 `05c6:9008`（详见 [`docs/DBR-W10_刷机与备份操作手册.md`](docs/DBR-W10_刷机与备份操作手册.md)）。
 > - **强制关机 / 重启**：同时长按 **`开机键 + 音量-`**。
 > - **进入底层 Fastboot 刷机模式**：**插入 USB 数据线**后，同时按住 **`开机键 + 音量-`** 即可进入 ABL Fastboot。
 > - **未插数据线时**：即使同时按住 **`开机键 + 音量-`**，设备仍会进入 **U-Boot** 启动流程（不会进入底层 Fastboot）。
@@ -178,7 +179,7 @@
 ├── AGENTS.md                         # 给 AI 助手的自动化刷机与适配操作规范
 ├── LICENSE                           # GPL-2.0-only（内核模块/DTS）+ MIT（脚本/文档）
 ├── docs/                             # 详细操作手册、硬件验证规范与历史排障归档
-│   ├── DBR-W10_刷机与备份操作手册.md
+│   ├── DBR-W10_刷机与备份操作手册.md            # 全流程人机双读刷机步骤手册（含鸿蒙 4.3 进 9008 手法与 AI 门禁）
 │   ├── DBR-W10_PM8150B旁路充电验证与开发记录.md  # PM8150B 只读遥测实锤数据 + 六阶段强制验证路径
 │   └── DBR-W10_Ubuntu刷机与排障交接记录.md
 ├── tools/
@@ -254,7 +255,7 @@
 
 ### 一、准备宿主环境并完成 9008 全量备份（支持 macOS / Linux，刷机前强制步骤）
 1. 按 [`tools/README.md`](tools/README.md) 安装 `bkerler/edl` 与 `adb` / `fastboot`；自行准备 SM8250 签名 Firehose Loader 并放入 `firmware/` 目录（详见 [`firmware/README.txt`](firmware/README.txt)）。
-2. 平板进入 Qualcomm HS-USB QDLoader 9008 模式，先执行环境检查与只读握手，再执行**全量备份**（切勿省略 `backup` 参数！）：
+2. 平板按「鸿蒙 4.3 点重启 → 灭屏瞬间按住 9008 工程线按钮 6–10 秒确认不亮屏再松手」进入 Qualcomm HS-USB QDLoader 9008 模式，先执行环境检查与只读握手，再执行**全量备份**（切勿省略 `backup` 参数！）：
    ```bash
    ./scripts/00_check_env.sh
    ./scripts/01_edl_probe_and_backup.sh probe    # 第 1 步：只读探测（约 5 秒，零写入）
