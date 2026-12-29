@@ -183,7 +183,8 @@
 │   ├── DBR-W10_PM8150B旁路充电验证与开发记录.md  # PM8150B 只读遥测实锤数据 + 六阶段强制验证路径
 │   └── DBR-W10_Ubuntu刷机与排障交接记录.md
 ├── tools/
-│   └── README.md                     # macOS / Linux 安装 bkerler/edl 与 platform-tools 指引
+│   ├── README.md                     # macOS / Linux 安装 bkerler/edl 与 platform-tools 指引
+│   └── README_Windows.md             # Windows 驱动（9008 / Fastboot）与工具一键安装指引
 ├── dts/                              # 最终修复版设备树源码与 FIT 描述
 │   ├── fcam-memfix.dts
 │   └── dbr-w00-fcam-memfix.its
@@ -198,7 +199,8 @@
 │   └── tfa9874-fix/                  # dbr-tfa9874.c + dbr-tfa9874-tables.h
 ├── firmware/
 │   └── README.txt                    # 9008 Loader / ABL 放置说明（仓库不含闭源二进制）
-├── scripts/                          # 跨平台（macOS / Linux）9008 备份、解锁、回滚与桌面补丁脚本
+├── scripts/                          # 跨平台（Windows PowerShell / macOS / Linux）9008 备份、解锁、回滚与桌面补丁脚本
+│   ├── windows/                      # Windows 原生 PowerShell 5.1/7+ 脚本（00/01/02/03/99）
 │   ├── 00_check_env.sh
 │   ├── 01_edl_probe_and_backup.sh
 │   ├── 02_prepare_unlock_abl.sh
@@ -253,13 +255,19 @@
 > [!TIP]
 > **给 AI 编程助手用户**：Clone 本仓库并下载 Release `v1.0.4` 后，直接让 AI 先阅读根目录的 **`AGENTS.md`** 即可按安全红线与固定流程操作。
 
-### 一、准备宿主环境并完成 9008 全量备份（支持 macOS / Linux，刷机前强制步骤）
-1. 按 [`tools/README.md`](tools/README.md) 安装 `bkerler/edl` 与 `adb` / `fastboot`；自行准备 SM8250 签名 Firehose Loader 并放入 `firmware/` 目录（详见 [`firmware/README.txt`](firmware/README.txt)）。
+### 一、准备宿主环境并完成 9008 全量备份（支持 Windows / macOS / Linux，刷机前强制步骤）
+1. 按 [`tools/README.md`](tools/README.md)（macOS / Linux）或 [`tools/README_Windows.md`](tools/README_Windows.md)（Windows）安装 `bkerler/edl` 与 `adb` / `fastboot`；自行准备 SM8250 签名 Firehose Loader 并放入 `firmware/` 目录（详见 [`firmware/README.txt`](firmware/README.txt)）。
 2. 平板按「鸿蒙 4.3 点重启 → 灭屏瞬间按住 9008 工程线按钮 6–10 秒确认不亮屏再松手」进入 Qualcomm HS-USB QDLoader 9008 模式，先执行环境检查与只读握手，再执行**全量备份**（切勿省略 `backup` 参数！）：
    ```bash
+   # macOS / Linux：
    ./scripts/00_check_env.sh
    ./scripts/01_edl_probe_and_backup.sh probe    # 第 1 步：只读探测（约 5 秒，零写入）
    ./scripts/01_edl_probe_and_backup.sh backup   # 第 2 步：全量备份并自动校验 SHA256SUMS.txt
+
+   # Windows (PowerShell 5.1 / 7+)：
+   powershell -ExecutionPolicy Bypass -File .\scripts\windows\00_check_env.ps1
+   powershell -ExecutionPolicy Bypass -File .\scripts\windows\01_edl_probe_and_backup.ps1 -Mode probe
+   powershell -ExecutionPolicy Bypass -File .\scripts\windows\01_edl_probe_and_backup.ps1 -Mode backup
    ```
 3. 确认屏幕输出 `✅ 备份与 SHA-256 完整性校验全部通过！` 后，将 `backups/<时间戳>/priority/` 与 `gpt/` 额外备份到外置硬盘或云盘，再进入后续写入步骤。
 
