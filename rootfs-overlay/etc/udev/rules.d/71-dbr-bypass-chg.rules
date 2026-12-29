@@ -1,0 +1,4 @@
+# Allow desktop users in plugdev group to toggle DBR-W10 hardware bypass & charge limit
+# All hardware safety guards (thermal, overvoltage, low-batt <=20%, 30s debounce, 12/hr budget)
+# remain strictly enforced inside dby-chg.ko kernel space.
+ACTION=="add", SUBSYSTEM=="module", KERNEL=="dby_chg", RUN+="/bin/chgrp plugdev /sys/module/dby_chg/parameters/bypass_enable /sys/module/dby_chg/parameters/charge_limit_pct", RUN+="/bin/chmod 0664 /sys/module/dby_chg/parameters/bypass_enable /sys/module/dby_chg/parameters/charge_limit_pct"

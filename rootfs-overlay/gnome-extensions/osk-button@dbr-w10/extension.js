@@ -25,6 +25,7 @@ const PEN_CHARGER_STATUS_DIR = '/run/dbr-pen-charger';
 const PEN_CHARGER_STATUS_PATH = '/run/dbr-pen-charger/status';
 const PEN_CHARGER_LEGACY_PATH = '/run/dbr-pen-charger.status';
 const TABLET_CHG_ONLINE_PATH = '/sys/class/power_supply/dby-chg/online';
+const TABLET_BYPASS_STATUS_PATH = '/sys/module/dby_chg/parameters/bypass_status';
 const TABLET_FG_DIR = '/sys/class/power_supply/dby-fg';
 const TABLET_TCPM_DIR = '/sys/class/power_supply/tcpm-source-psy-c440000.spmi:pmic@2:typec@1500';
 const CHARGE_PILL_HOLD_MS = 3600;
@@ -1412,6 +1413,21 @@ export default class DbrTabletControlsExtension extends Extension {
         const tcpmVStr = this._readSysfsText(`${TABLET_TCPM_DIR}/voltage_now`);
         const tcpmIStr = this._readSysfsText(`${TABLET_TCPM_DIR}/current_now`);
         const usbTypeStr = this._readSysfsText(`${TABLET_TCPM_DIR}/usb_type`) || '';
+        const bpRaw = this._readSysfsText(TABLET_BYPASS_STATUS_PATH);
+        let bypassActive = false;
+        let bypassMode = '';
+        let bypassLimit = 0;
+        if (bpRaw) {
+            const kv = {};
+            for (const tok of bpRaw.split(/\s+/)) {
+                const idx = tok.indexOf('=');
+                if (idx > 0)
+                    kv[tok.slice(0, idx)] = tok.slice(idx + 1);
+            }
+            bypassActive = kv.active === '1';
+            bypassMode = kv.mode || '';
+            bypassLimit = Number.parseInt(kv.limit_pct || '0', 10) || 0;
+        }
 
         const online = onlineStr === '1';
         const pct = capStr !== null && capStr !== '' ? Number.parseInt(capStr, 10) : this._tabletPct;
@@ -1420,34 +1436,43 @@ export default class DbrTabletControlsExtension extends Extension {
         const pdWatts = (vV > 0 && iA > 0) ? Math.round(vV * iA) : 0;
         const isFast = vV >= 8.5 || pdWatts >= 15 || usbTypeStr.includes('[PD_PPS]');
 
-        return {online, pct, statusStr, pdWatts, isFast};
+        return {online, pct, statusStr, pdWatts, isFast, bypassActive, bypassMode, bypassLimit};
     }
 
     _buildTabletPillVisual(kind, info) {
-        const isFull = kind === 'full' || info.statusStr === 'Full';
-        const isFast = !isFull && info.isFast;
-        const accentColor = isFast ? '#38bdf8' : '#34d399';
-        const badgeBg = isFast ? 'rgba(56, 189, 248, 0.22)' : 'rgba(52, 211, 153, 0.20)';
+        const isBypass = kind === 'bypass' || (info.online && info.bypassActive && info.bypassMode !== 'full' && kind !== 'charging');
+        const isFull = !isBypass && (kind === 'full' || info.statusStr === 'Full');
+        const isFast = !isFull && !isBypass && info.isFast;
+        const accentColor = isBypass ? '#2dd4bf' : (isFast ? '#38bdf8' : '#34d399');
+        const badgeBg = isBypass
+            ? 'rgba(45, 212, 191, 0.22)'
+            : (isFast ? 'rgba(56, 189, 248, 0.22)' : 'rgba(52, 211, 153, 0.20)');
 
         let subtitle;
-        if (isFull)
-            subtitle = '电池已充满';
-        else if (isFast)
+        if (isBypass) {
+            if (info.bypassMode === 'limit' && info.bypassLimit > 0)
+                subtitle = `已达 ${info.bypassLimit}% 上限 · 硬件旁路直供`;
+            else
+                subtitle = '硬件旁路直供中 · 电芯休眠';
+        } else if (isFull) {
+            subtitle = '电池已充满 · 旁路直供中';
+        } else if (isFast) {
             subtitle = info.pdWatts >= 15 ? `PD 快速充电 · ${info.pdWatts}W` : 'PD 快速充电中';
-        else if (info.pdWatts >= 8)
+        } else if (info.pdWatts >= 8) {
             subtitle = `正在充电 · ${info.pdWatts}W`;
-        else
+        } else {
             subtitle = '正在充电';
+        }
 
         return {
             owner: 'tablet',
-            iconName: isFull ? 'battery-full-charged-symbolic' : 'battery-full-charging-symbolic',
+            iconName: (isFull || isBypass) ? 'battery-full-charged-symbolic' : 'battery-full-charging-symbolic',
             accentColor,
             badgeBg,
             title: 'MatePad 11',
             subtitle,
             pct: info.pct,
-            isFull,
+            isFull: isFull || isBypass,
         };
     }
 
@@ -1483,7 +1508,9 @@ export default class DbrTabletControlsExtension extends Extension {
                             const wasOnline = this._tabletOnline;
                             this._tabletOnline = online;
                             if (!wasOnline && online) {
-                                this._triggerTabletChargePill('charging');
+                                const cur = this._readTabletChargeInfo();
+                                const kind = (cur.bypassActive && cur.bypassMode !== 'full') ? 'bypass' : 'charging';
+                                this._triggerTabletChargePill(kind);
                             } else if (wasOnline && !online && this._tabletPdRefreshId) {
                                 GLib.source_remove(this._tabletPdRefreshId);
                                 this._tabletPdRefreshId = 0;
@@ -1503,6 +1530,10 @@ export default class DbrTabletControlsExtension extends Extension {
                                     this._triggerTabletChargePill('charging');
                                 } else if (state === 4 && prev !== 4 && this._tabletOnline) {
                                     this._triggerTabletChargePill('full');
+                                } else if (state === 5 && prev !== 5 && this._tabletOnline) {
+                                    const cur = this._readTabletChargeInfo();
+                                    if (cur.bypassActive && cur.bypassMode !== 'full')
+                                        this._triggerTabletChargePill('bypass');
                                 }
                             }
                         }

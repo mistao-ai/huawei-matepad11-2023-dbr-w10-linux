@@ -41,7 +41,7 @@
    sudo apt update
    sudo apt install -y python3-dbus python3-gi gir1.2-adw-1 gir1.2-dbusmenu-glib-0.4 \
      gstreamer1.0-pipewire gstreamer1.0-plugins-good v4l-utils i2c-tools
-   sudo usermod -aG video,input "$USER"
+   sudo usermod -aG video,input,plugdev "$USER"
    ```
 
 4. **部署内核模块、SoftISP 补丁与 `rootfs-overlay`**：
@@ -95,8 +95,13 @@
    fi
 
    systemctl --user daemon-reload
+   # 注：dbr-sysmon@dbr-w10 已集成「相机助手」前/后摄切换与四档对焦，默认无需重复启用 dbr-camera-tray.service
    systemctl --user enable --now \
-     dbr-vcam-relay.service dbr-camera-tray.service dbr-powerkey-lock.service
+     dbr-vcam-relay.service dbr-powerkey-lock.service
+
+   # 可选：部署 PM8150B 硬件旁路直供与充电上限驱动（先备份原 dby-chg.ko 至 backup-orig/，支持 rollback_bypass.sh 一键回滚）
+   # 仅需单模块编译 drivers/bypass-chg/dby-chg.ko，严禁动 reserved3 分区；部署后执行：
+   # ./drivers/bypass-chg/install_bypass.sh
    ```
 
 5. **验收检查清单**：
@@ -105,5 +110,6 @@
    - `iw dev wlp1s0 get power_save` 显示 `Power save: off`；
    - `dmesg | grep -E 'HI846|dbr_pen_probe|tfa9874'` 确认前摄、触控/手写笔与功放全部加载正常；
    - `v4l2-ctl --list-devices` 可见 `MatePad Front Camera (/dev/video20)` 与 `MatePad Rear Camera (/dev/video21)`；
-   - `systemctl --user is-active dbr-vcam-relay.service dbr-camera-tray.service dbr-powerkey-lock.service` 均为 `active`，`systemctl is-enabled suspend.target` 显示 `masked`，且 `grep libdbr-no-dpms.so /proc/$(pgrep -x gsd-power)/maps` 与 `grep libdbr-stylus-cursor.so /proc/$(pgrep -x gnome-shell)/maps` 均有命中；
+   - `systemctl --user is-active dbr-vcam-relay.service dbr-powerkey-lock.service` 均为 `active`，`systemctl is-enabled suspend.target` 显示 `masked`，且 `grep libdbr-no-dpms.so /proc/$(pgrep -x gsd-power)/maps` 与 `grep libdbr-stylus-cursor.so /proc/$(pgrep -x gnome-shell)/maps` 均有命中；
+   - 若部署了旁路充电模块：`cat /sys/module/dby_chg/parameters/bypass_status` 显示 `ready=1` 且 `stopped=0x0`，`/sys/module/dby_chg/parameters/{bypass_enable,charge_limit_pct}` 权限为 `root:plugdev 0664`，且 `/lib/modules/6.12.0/backup-orig/dby-chg.ko` 备份完整；
    - `gnome-extensions info dbr-sysmon@dbr-w10` 与 `gnome-extensions info osk-button@dbr-w10` 均为 `ACTIVE` 且 `journalctl -b -t gnome-shell` 无扩展错误；若启用了 SLPI 传感器，`systemctl is-active dbr-hexagonrpcd.service dbr-sensor-proxy.service dbr-knuckle-screenshot.service` 均为 `active`。

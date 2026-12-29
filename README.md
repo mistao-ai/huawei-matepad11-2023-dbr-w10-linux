@@ -16,11 +16,12 @@
 
 1. **根治 SM8250 随机硬死机（XPU 内存黑洞 Bug）**：定位并修复设备树中重复 `/memory` 节点重新暴露 `0xbbb00000..0xc0000000`（69 MB 固件黑洞）以及 `0x80000000..0x90500000` 区间 4 处漏标 `no-map`（6.3 MB）的致命缺陷，彻底消除大文件写入、解包、浏览器多开时的单核 AXI 总线硬锁死。
 2. **前置摄像头（SK Hynix `HI846` 8MP）与后置摄像头（`S5K3L6` 13MP + `FP5510`）全面打通**：攻克 `gpio153` EGPIO 前摄供电、修复 SM8250 `i2c-qcom-cci` 休眠后切换超时与 `qcom-camss` 停流卡死、修正横屏方向与后置 180° 倒置；基于原厂 5 色温 CCM + `libcamera 0.7.0` SoftISP 补丁根治暗部偏紫/强光偏粉/逆光偏绿。
-3. **微信 / QQ / 飞书 / 腾讯会议通用摄像头 +「相机助手」**：通过 `v4l2loopback` + 零空闲占用接力服务 `dbr-vcam-relay` 让第三方视频通话软件默认调用前置摄像头且支持通话中随时热切后置（自动正立）；配套顶栏托盘 `dbr-camera-tray` 与 GTK4 浮窗 `dbr-camera-panel` 提供后置 `fp5510` 四档预设及滑块手动调焦。
-4. **华为 M-Pencil 2 代完整体验（免改代码换笔通用 + 专属光标 + 浮动通知）**：实现 240 Hz 压感与倾角输入、Wayland/Mutter 精准坐标系对齐、`dbr-mpencil.py` BlueZ 动态自动发现与 `0.15s` 离屏抬笔看门狗、`ILITEK_TDDI` 触控防掉帧守护、`CPS8601` 磁吸无线充（`0.65s` 快速吸附检测）；新增 `libdbr-stylus-cursor.so`（Hook Mutter 50 `MetaSpriteClass->update_cursor` 消除左上角残留幽灵箭头）+ Cairo 像素级手写笔专属光标，以及鸿蒙风格的**手写笔磁吸充电 / 平板 USB-C 快充 / 蓝牙耳机键鼠电量**顶部浮动通知胶囊。
+3. **微信 / QQ / 飞书 / 腾讯会议通用摄像头 +「相机助手」**：通过 `v4l2loopback` + 零空闲占用接力服务 `dbr-vcam-relay` 让第三方视频通话软件默认调用前置摄像头且支持通话中随时热切后置（自动正立）；「相机助手」现已直接集成到顶栏硬件监控面板 `dbr-sysmon@dbr-w10`（紧凑单行前/后摄热切、实时串流状态徽章、后置 `fp5510` 四档快捷对焦与 GTK4 完整滑块浮窗 `dbr-camera-panel` 入口，原独立托盘 `dbr-camera-tray` 作为可选组件保留）。
+4. **华为 M-Pencil 2 代完整体验（免改代码换笔通用 + 专属光标 + 浮动通知）**：实现 240 Hz 压感与倾角输入、Wayland/Mutter 精准坐标系对齐、`dbr-mpencil.py` BlueZ 动态自动发现与 `0.15s` 离屏抬笔看门狗、`ILITEK_TDDI` 触控防掉帧守护、`CPS8601` 磁吸无线充（`0.65s` 快速吸附检测）；新增 `libdbr-stylus-cursor.so`（Hook Mutter 50 `MetaSpriteClass->update_cursor` 消除左上角残留幽灵箭头）+ Cairo 像素级手写笔专属光标，以及鸿蒙风格的**手写笔磁吸充电 / 平板 USB-C 快充与硬件旁路直供 / 蓝牙耳机键鼠电量**顶部浮动通知胶囊。
 5. **电源键平板手感锁屏息屏 + 物理组合键截屏 + 根治睡眠卡死与开屏花屏**：系统级禁用不稳定的 `s2idle` 挂起与看门狗误杀；通过 `91-dbr-mutter-noubwc.conf`、`libdbr-no-dpms.so` 与 `dbr-powerkey-lock`（直控 `RT4539` 硬件 `bl_power`）实现 `<10ms` 秒亮屏、零花屏/零半屏黑屏，并支持长按关机弹窗与 **`开机键 + 音量-` 短按截屏**。
 6. **SLPI 自动旋转、无极丝滑自动亮度与指关节双击截屏**：纯 Python `dbr-sensor-proxy`（`net.hadess.SensorProxy`）补偿 `rotation=90` 屏幕偏移实现四向精准自动旋转，外接蓝牙鼠标时自动保持横屏/当前方向不回跳竖屏；控制中心亮度条左侧太阳图标一键切换 60 fps 无极平滑自动亮度；新增 **`dbr-knuckle-screenshot`**（融合 400 Hz LIS2DW12 Z 轴冲击与本地 `32×50` 电容触摸矩阵）实现鸿蒙同款**指关节双击截屏**（附校准工具 `dbr-knuckle-calibrate`）。
-7. **顶栏硬件监控扩展（`dbr-sysmon@dbr-w10`）、麦克风完整修复与虚拟键盘深度优化**：自研自适应浅/深色毛玻璃硬件监控面板（SM8250 大小核频率/温度折线、8 GB 内存分布、`wlp1s0` 实时网速折线、`dby-fg` 电池与 PD/PPS 实时功率、Adreno 650 频率/温度、360° 刷新动画、两步防误触重启到 U-Boot/Fastboot，同时统一收紧顶栏右侧图标间距）；完成四扬声器 `TFA9874` + `ES7243E` 麦克风（`MultiMedia3` + `52-dbr-mic-s16.conf`）全链路调优；`scripts/patch_gjsosk.py` 为 GJS 屏幕键盘提供全量简体中文汉化、新增 **`68键紧凑布局 (65%)`**、修复自由拖动与长按连发定时器泄漏。
+7. **顶栏硬件监控扩展（`dbr-sysmon@dbr-w10`）、麦克风完整修复与虚拟键盘深度优化**：自研自适应浅/深色毛玻璃硬件监控面板（SM8250 大小核频率/温度折线、8 GB 内存分布、`wlp1s0` 实时网速折线、`dby-fg` 电池与 PD/PPS 实时功率、硬件旁路直供/限充快捷控制、集成紧凑版「相机助手」、Adreno 650 频率/温度、360° 刷新动画、两步防误触重启到 U-Boot/Fastboot，同时统一收紧顶栏右侧图标间距）；完成四扬声器 `TFA9874` + `ES7243E` 麦克风（`MultiMedia3` + `52-dbr-mic-s16.conf`）全链路调优；`scripts/patch_gjsosk.py` 为 GJS 屏幕键盘提供全量简体中文汉化、新增 **`68键紧凑布局 (65%)`**、修复自由拖动与长按连发定时器泄漏。
+8. **PM8150B 硬件旁路直供（Bypass Charging）与充电上限保护**：基于 `dby-chg` 扩展硬件充电路径关断能力（`drivers/bypass-chg/`），通过 `bypass_enable` 与 `charge_limit_pct`（`50%–95%` 含 `5%` 迟滞与 `≤20% / <3.70V` 低电兜底）在不掉 PD 9V 握手的前提下将 PM8150B 切换为系统直供（实测高负载下电池电流稳定在 `≈ -2.4 mA`、充电芯片降温 `18–22°C`）；配套 `71-dbr-bypass-chg.rules`（`plugdev` 组免 sudo 切换）、9 项宿主 C 单元测试、`install_bypass.sh` 自动原版备份与 `rollback_bypass.sh` 一键回滚。
 
 ---
 
@@ -70,9 +71,9 @@
 | **Wi-Fi 6** | Qualcomm `QCA6390/6391` (`ath11k_pci`) | ✅ 正常 | 已持久化关闭 Wi-Fi Power Save 提升稳定性 |
 | **蓝牙** | WCN685x / QCA6390 BT | ✅ 正常 | 支持音频、键鼠与 M-Pencil 2/3 保活，蓝牙耳机/键鼠连接时自动弹窗显示电量 |
 | **USB Type-C OTG** | `dwc3` / `qcom-pmic-tcpm` | ✅ 正常 | 支持外接 U 盘、移动硬盘、键鼠、扩展坞与 USB CDC-NCM 网卡（`dbr-usb-ncm.sh`） |
-| **电池与充电** | `dby_chg` / `dby_fg_readonly` | ✅ 正常 | 支持电量/功率读取、PD/PPS 快充管理与插拔电浮动提示 |
+| **电池与充电** | `dby_chg` / `dby_fg_readonly` | ✅ 正常 | 电量/功率读取、PD/PPS 快充、PM8150B **硬件旁路直供与 50%–95% 充电上限**（实测电芯 `≈ -2.4 mA`）及浮动提示 |
 | **锁屏息屏 / 电源键** | `pm8941_pwrkey` + `dbr-powerkey-lock` | ✅ 正常 | 短按秒锁屏灭屏 / 秒亮屏（背光遮蔽防花屏），长按唤出关机菜单；已禁用不稳定的 `s2idle` |
-| **顶栏状态监控与虚拟键盘** | `dbr-sysmon@dbr-w10` + `patch_gjsosk.py` | ✅ 正常 | 顶栏紧凑单胶囊硬件监控弹窗（含 360° 刷新动画与统一顶栏间距）；GJS OSK 全量中文 + 68 键布局 + 防连发泄漏 |
+| **顶栏状态监控与虚拟键盘** | `dbr-sysmon@dbr-w10` + `patch_gjsosk.py` | ✅ 正常 | 顶栏紧凑单胶囊硬件监控弹窗（集成旁路直供/限充控制、紧凑「相机助手」与 360° 刷新动画）；GJS OSK 全量中文 + 68 键布局 |
 | **内置分区防护** | udev 规则 | ✅ 正常 | `99-hide-internal-ufs.rules` 隐藏原厂 UFS 小卷，避免误挂载（不影响外接 OTG） |
 | **深度休眠 (`s2idle`)** | `systemd-sleep` | ❌ 已主动禁用 | 主线 SM8250 仅支持 `s2idle`，超 3 分钟唤醒会触发 `logind` 看门狗强杀与 DPU/音频异常，已改用安全的「锁屏 + DPMS 灭屏」 |
 
@@ -185,6 +186,7 @@
 │   ├── fcam-memfix.dts
 │   └── dbr-w00-fcam-memfix.its
 ├── drivers/                          # 自编译内核模块源码、补丁与用户态拦截库
+│   ├── bypass-chg/                   # PM8150B 硬件旁路直供与充电上限驱动（dby-chg.c / 单测 / 安装与回滚脚本）
 │   ├── pen-probe/                    # dbr_pen_probe.c (v4)
 │   ├── front-cam/                    # hi846.c + hi846_dbr_regs.h + fp5510.c
 │   ├── camera-fixes/                 # CAMSS/CCI/S5K3L6 内核补丁 + libcamera 0.7.0 SoftISP 补丁
@@ -210,7 +212,7 @@
     │   │   ├── sleep.conf.d/         # 99-dbr-disable-suspend.conf
     │   │   ├── system/               # 9 个硬件/传感器/指关节系统服务 + logind/udevd/oomd 防看门狗误杀 drop-in
     │   │   └── user/                 # dbr-vcam-relay, dbr-camera-tray, dbr-powerkey-lock + gsd-power / gnome-shell / pipewire drop-in
-    │   ├── udev/rules.d/             # 70-dbr-powerkey.rules (含音量减与 uinput), 80-dbr-mpencil.rules, 99-dbr-dma-heap.rules 等
+    │   ├── udev/rules.d/             # 70-dbr-powerkey.rules (含音量减与 uinput), 71-dbr-bypass-chg.rules, 80-dbr-mpencil.rules, 99-dbr-dma-heap.rules 等
     │   └── wireplumber/wireplumber.conf.d/ # 51-dbr-speaker-s16.conf, 52-dbr-mic-s16.conf, 99-dbr-ignore-v4l2loopback.conf
     ├── usr/
     │   ├── local/bin/                # dbr-mpencil.py, dbr-pen-charger.py, dbr-sensor-proxy, dbr-knuckle-screenshot, dbr-knuckle-calibrate, dbr-powerkey-lock, dbr-vcam-relay, dbr-camera-panel, dbr-camera-tray 等
@@ -220,8 +222,8 @@
     │       ├── applications/         # dbr-camera-panel.desktop
     │       └── libcamera/ipa/simple/ # hi846.yaml, s5k3l6.yaml
     └── gnome-extensions/
-        ├── osk-button@dbr-w10/       # 自动旋转保横屏 + 丝滑自动亮度 + 专属笔光标 + 充电/蓝牙浮动通知
-        └── dbr-sysmon@dbr-w10/       # 顶部状态栏硬件监控胶囊 + 自适应毛玻璃弹窗 + 顶栏间距统一
+        ├── osk-button@dbr-w10/       # 自动旋转保横屏 + 丝滑自动亮度 + 专属笔光标 + 快充/旁路直供/蓝牙浮动通知
+        └── dbr-sysmon@dbr-w10/       # 顶部状态栏硬件监控胶囊 + 旁路直供/限充控制 + 集成相机助手 + 顶栏间距统一
 ```
 
 ---
@@ -262,12 +264,12 @@
 3. 在 `userdata` 分区格式化并部署 Ubuntu 26.04 LTS ARM64 根文件系统。
 
 ### 三、目标系统依赖、内核模块与服务部署（在平板上执行）
-1. 安装 Ubuntu 26.04 运行依赖并将桌面用户加入 `video`、`input` 组（加组后需重新登录生效）：
+1. 安装 Ubuntu 26.04 运行依赖并将桌面用户加入 `video`、`input`、`plugdev` 组（`plugdev` 用于免 sudo 切换旁路直供/限充，加组后需重新登录生效）：
    ```bash
    sudo apt update
    sudo apt install -y python3-dbus python3-gi gir1.2-adw-1 gir1.2-dbusmenu-glib-0.4 \
      gstreamer1.0-pipewire gstreamer1.0-plugins-good v4l-utils i2c-tools
-   sudo usermod -aG video,input "$USER"
+   sudo usermod -aG video,input,plugdev "$USER"
    ```
 2. 按顺序解压 `v1.0.3` 内核模块与 `libcamera` 偏色修复包（**基础包解压到 `/usr/lib/modules/`，整合修复包解压到 `/usr/lib/modules/6.12.0/`**，精确覆盖无重复）：
    ```bash
@@ -327,8 +329,14 @@
    fi
 
    systemctl --user daemon-reload
+   # 注：dbr-sysmon@dbr-w10 已内置紧凑「相机助手」（前/后摄切换 + 后置四档对焦），默认无需再启用独立托盘 dbr-camera-tray.service
    systemctl --user enable --now \
-     dbr-vcam-relay.service dbr-camera-tray.service dbr-powerkey-lock.service
+     dbr-vcam-relay.service dbr-powerkey-lock.service
+
+   # 可选：安装 PM8150B 硬件旁路直供与充电上限驱动（支持热替换、原版 dby-chg.ko 自动备份与一键回滚，严禁动 reserved3 分区）
+   # 仅需单模块编译 drivers/bypass-chg/dby-chg.ko（主机可执行 make -C drivers/bypass-chg test 跑 9 项状态机单测），随后运行：
+   # ./drivers/bypass-chg/install_bypass.sh
+   # 如需还原原版充电模块，随时执行：./drivers/bypass-chg/rollback_bypass.sh
    ```
    > **提示**：切勿在已登录的 GNOME Wayland 桌面内执行 `systemctl restart systemd-logind`（会导致桌面断联）；`logind.conf.d` 和看门狗 drop-in 会在下次正常重启时自动生效。
 
@@ -361,6 +369,7 @@ sudo sync && sudo reboot
 - [ ] **后置摄像头连续自动对焦（CAF）**：目前可通过「相机助手」顶栏/浮窗手动调节 `fp5510` 焦距（四档预设 + `0..1023` 滑块），后续计划与 libcamera 3A 联动完善自动对焦。
 - [x] **微信/第三方应用麦克风格式兼容**：已完成 UCM2 `MultiMedia3 Mixer QUAT_MI2S_TX` + `52-dbr-mic-s16.conf` 48 kHz `S16LE` 调优，人声录音与通话恢复正常。
 - [x] **SLPI 自动旋转、自动亮度、指关节双击截屏与顶栏硬件监控**：已完成全链路适配与桌面体验打磨。
+- [x] **PM8150B 硬件旁路直供与充电上限保护**：新增 `drivers/bypass-chg/`（`bypass_enable` / `charge_limit_pct` / `bypass_status`）、`71-dbr-bypass-chg.rules` 以及 `dbr-sysmon@dbr-w10`（含内置「相机助手」与旁路控制）和 `osk-button@dbr-w10` 联动浮动提示，支持自动备份与一键回滚。
 - [ ] **110 面板批次适配与上游提交**：整理 `110` 面板 DTS 变体，并向上游提交 `pinctrl-sm8250.c` EGPIO 补丁与 `DBR-W10` 内存黑洞修复。
 
 ---

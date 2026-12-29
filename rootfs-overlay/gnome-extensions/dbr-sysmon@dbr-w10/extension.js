@@ -12,6 +12,21 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 const INTERFACE_SCHEMA = 'org.gnome.desktop.interface';
 const BAT_FG_DIR = '/sys/class/power_supply/dby-fg';
 const BAT_CHG_ONLINE = '/sys/class/power_supply/dby-chg/online';
+const BYPASS_ENABLE_PATH = '/sys/module/dby_chg/parameters/bypass_enable';
+const BYPASS_LIMIT_PATH = '/sys/module/dby_chg/parameters/charge_limit_pct';
+const BYPASS_STATUS_PATH = '/sys/module/dby_chg/parameters/bypass_status';
+const BYPASS_LIMIT_PRESETS = [0, 80, 85, 90];
+const BYPASS_CONF_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'dbr-w10']);
+const BYPASS_CONF_PATH = GLib.build_filenamev([BYPASS_CONF_DIR, 'bypass-chg.json']);
+const VCAM_RUNTIME_DIR = GLib.get_user_runtime_dir();
+const VCAM_SOURCE_PATH = GLib.build_filenamev([VCAM_RUNTIME_DIR, 'dbr-vcam-video20-source']);
+const VCAM_STATUS_PATH = GLib.build_filenamev([VCAM_RUNTIME_DIR, 'dbr-vcam-status.json']);
+const CAM_FOCUS_PRESETS = [
+    {label: '远景', value: 120},
+    {label: '常规', value: 260},
+    {label: '近景', value: 460},
+    {label: '微距', value: 720},
+];
 const TCPM_DIR = '/sys/class/power_supply/tcpm-source-psy-c440000.spmi:pmic@2:typec@1500';
 const GPU_DIR = '/sys/class/devfreq/3d00000.gpu';
 const BL_DIR = '/sys/class/backlight/rt4539-backlight';
@@ -37,6 +52,49 @@ function readInt(path, fallback = 0) {
         return fallback;
     const n = Number.parseInt(t, 10);
     return Number.isFinite(n) ? n : fallback;
+}
+
+function writeSysfs(path, text) {
+    try {
+        const f = Gio.File.new_for_path(path);
+        const stream = f.open_readwrite(null);
+        const out = stream.get_output_stream();
+        out.write_all(new TextEncoder().encode(`${text}\n`), null);
+        out.flush(null);
+        stream.close(null);
+        return true;
+    } catch (e) {
+        console.warn(`DBR-SysMon: writeSysfs(${path}, ${text}) failed: ${e.message}`);
+        return false;
+    }
+}
+
+function readBypassStatus() {
+    const raw = readText(BYPASS_STATUS_PATH);
+    if (!raw)
+        return null;
+    const kv = {};
+    for (const tok of raw.split(/\s+/)) {
+        const idx = tok.indexOf('=');
+        if (idx > 0)
+            kv[tok.slice(0, idx)] = tok.slice(idx + 1);
+    }
+    return {
+        ready: kv.ready === '1',
+        active: kv.active === '1',
+        mode: kv.mode || 'unknown',
+        online: Number.parseInt(kv.online || '0', 10) === 1,
+        enableReg: kv.enable_reg || '',
+        wantEnable: kv.want_enable === '1',
+        bypassEn: Number.parseInt(kv.bypass_en || '0', 10) === 1,
+        limitPct: Number.parseInt(kv.limit_pct || '0', 10) || 0,
+        limitAct: kv.limit_act === '1',
+        lowBatt: kv.low_batt === '1',
+        full: kv.full === '1',
+        cooldownS: Number.parseInt(kv.cooldown_s || '0', 10) || 0,
+        budgetRem: Number.parseInt(kv.budget_rem || '12', 10) || 0,
+        stopped: kv.stopped || '0x0',
+    };
 }
 
 function formatRate(bps) {
@@ -70,6 +128,15 @@ function formatBytes(bytes) {
     if (mb < 1024)
         return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB`;
     return `${(mb / 1024).toFixed(2)} GB`;
+}
+
+function formatCompactBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 0)
+        return '0M';
+    const mb = bytes / (1024 * 1024);
+    if (mb < 1024)
+        return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)}M`;
+    return `${(mb / 1024).toFixed(1)}G`;
 }
 
 function formatKiB(kib) {
@@ -168,6 +235,11 @@ class SysMonIndicator extends PanelMenu.Button {
         this._armedTarget = null;
         this._armTimerId = 0;
         this._refreshAnimTimerId = 0;
+        this._bypassRefreshTimerId = 0;
+        this._lastBypass = null;
+        this._camFocusVal = 260;
+        this._camFocusBtns = [];
+        this._camIsRear = false;
 
         this.add_style_class_name('dbr-sysmon-panel-btn');
 
@@ -193,9 +265,215 @@ class SysMonIndicator extends PanelMenu.Button {
             this._restartTimer();
         });
 
-        // Initial baseline sample + start lightweight background timer
+        // Initial baseline sample + restore saved charge limit + start lightweight background timer
+        this._restoreSavedChargeLimit();
         this._sampleAndRender(false);
         this._restartTimer();
+    }
+
+    _restoreSavedChargeLimit() {
+        try {
+            if (!GLib.file_test(BYPASS_LIMIT_PATH, GLib.FileTest.EXISTS))
+                return;
+            const raw = readText(BYPASS_CONF_PATH);
+            if (!raw)
+                return;
+            const cfg = JSON.parse(raw);
+            const lim = Number.parseInt(String(cfg.charge_limit_pct ?? 0), 10);
+            if (lim === 0 || (lim >= 50 && lim <= 95)) {
+                const cur = readInt(BYPASS_LIMIT_PATH, 0);
+                if (cur !== lim)
+                    writeSysfs(BYPASS_LIMIT_PATH, String(lim));
+            }
+        } catch (e) {
+            console.warn(`DBR-SysMon: restoreSavedChargeLimit failed: ${e.message}`);
+        }
+    }
+
+    _saveChargeLimit(lim) {
+        try {
+            GLib.mkdir_with_parents(BYPASS_CONF_DIR, 0o755);
+            const json = JSON.stringify({charge_limit_pct: lim}, null, 2);
+            GLib.file_set_contents(BYPASS_CONF_PATH, `${json}\n`);
+        } catch (e) {
+            console.warn(`DBR-SysMon: saveChargeLimit failed: ${e.message}`);
+        }
+    }
+
+    _scheduleBypassRefresh() {
+        if (this._bypassRefreshTimerId) {
+            GLib.source_remove(this._bypassRefreshTimerId);
+            this._bypassRefreshTimerId = 0;
+        }
+        this._bypassRefreshTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 350, () => {
+            this._bypassRefreshTimerId = 0;
+            if (!this._destroyed)
+                this._sampleAndRender(this._menuOpen);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _onToggleBypassClicked() {
+        const bp = readBypassStatus();
+        if (!bp)
+            return;
+        const nextVal = bp.bypassEn ? 0 : 1;
+        if (writeSysfs(BYPASS_ENABLE_PATH, String(nextVal))) {
+            this._sampleAndRender(true);
+            this._scheduleBypassRefresh();
+        }
+    }
+
+    _onCycleLimitClicked() {
+        const bp = readBypassStatus();
+        if (!bp)
+            return;
+        const idx = BYPASS_LIMIT_PRESETS.indexOf(bp.limitPct);
+        const nextLim = BYPASS_LIMIT_PRESETS[(idx + 1) % BYPASS_LIMIT_PRESETS.length];
+        if (writeSysfs(BYPASS_LIMIT_PATH, String(nextLim))) {
+            this._saveChargeLimit(nextLim);
+            this._sampleAndRender(true);
+            this._scheduleBypassRefresh();
+        }
+    }
+
+    _readCameraState() {
+        let source = (readText(VCAM_SOURCE_PATH) || 'front').toLowerCase();
+        if (source !== 'front' && source !== 'rear')
+            source = 'front';
+        let streaming = false;
+        let activeLens = null;
+        let fps = 0;
+        try {
+            const raw = readText(VCAM_STATUS_PATH);
+            if (raw) {
+                const st = JSON.parse(raw);
+                streaming = Boolean(st.streaming);
+                activeLens = st.active_lens || null;
+                fps = Number(st.fps || 0);
+            }
+        } catch (_e) {
+        }
+        return {source, streaming, activeLens, fps};
+    }
+
+    _spawnDetached(argv) {
+        try {
+            Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE);
+        } catch (e) {
+            console.warn(`DBR-SysMon: spawn(${argv.join(' ')}) failed: ${e.message}`);
+        }
+    }
+
+    _sendCameraNotify(title, body) {
+        this._spawnDetached([
+            'notify-send', '-a', '相机助手',
+            '-i', 'camera-switch-symbolic', '-t', '2000',
+            title, body,
+        ]);
+    }
+
+    _switchCameraLens(lens) {
+        try {
+            GLib.mkdir_with_parents(VCAM_RUNTIME_DIR, 0o700);
+            GLib.file_set_contents(VCAM_SOURCE_PATH, `${lens}\n`);
+            this._spawnDetached(['systemctl', '--user', 'kill', '-s', 'USR1', 'dbr-vcam-relay.service']);
+            const cn = lens === 'rear' ? '后置摄像头' : '前置摄像头（默认）';
+            this._sendCameraNotify('已切换通话镜头', `当前已切换为：${cn}`);
+            this._refreshCameraUi();
+        } catch (e) {
+            this._sendCameraNotify('切换镜头失败', e.message);
+        }
+    }
+
+    _findFp5510Subdev() {
+        try {
+            const dir = Gio.File.new_for_path('/sys/class/video4linux');
+            const en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+            let info;
+            while ((info = en.next_file(null)) !== null) {
+                const name = info.get_name();
+                if (!name.startsWith('v4l-subdev'))
+                    continue;
+                const drv = readText(`/sys/class/video4linux/${name}/name`) || '';
+                if (drv.startsWith('fp5510'))
+                    return `/dev/${name}`;
+            }
+        } catch (_e) {
+        }
+        return null;
+    }
+
+    _applyRearFocusPreset(label, value) {
+        const subdev = this._findFp5510Subdev();
+        if (!subdev) {
+            this._sendCameraNotify('后置对焦提示', '未检测到后置对焦马达');
+            return;
+        }
+        try {
+            const proc = Gio.Subprocess.new(
+                ['v4l2-ctl', '-d', subdev, '--set-ctrl', `focus_absolute=${value}`],
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
+            );
+            proc.communicate_utf8_async(null, null, (p, res) => {
+                try {
+                    p.communicate_utf8_finish(res);
+                    if (p.get_successful()) {
+                        this._camFocusVal = value;
+                        if (!this._destroyed)
+                            this._refreshCameraUi();
+                        this._sendCameraNotify(`后置对焦 · ${label}`, `后置已对焦至 ${value}`);
+                    } else {
+                        this._sendCameraNotify('后置对焦提示', '请先开启后置摄像头预览后再调焦');
+                    }
+                } catch (_e) {
+                    this._sendCameraNotify('后置对焦提示', '请先开启后置摄像头预览后再调焦');
+                }
+            });
+        } catch (e) {
+            this._sendCameraNotify('后置对焦提示', e.message);
+        }
+    }
+
+    _refreshCameraUi() {
+        if (!this._camBadge || !this._camFrontBtn || !this._camRearBtn)
+            return;
+        const st = this._readCameraState();
+        const isRear = st.source === 'rear';
+        this._camIsRear = isRear;
+        const liveLens = st.activeLens || st.source;
+
+        this._camBadge.remove_style_class_name('dbr-sysmon-pill-blue');
+        this._camBadge.remove_style_class_name('dbr-sysmon-pill-green');
+        this._camBadge.remove_style_class_name('dbr-sysmon-pill-teal');
+        if (st.streaming) {
+            const fpsTag = st.fps >= 1 ? ` ${Math.round(st.fps)}` : '';
+            this._camBadge.text = `● ${liveLens === 'rear' ? '后置' : '前置'}${fpsTag}`;
+            this._camBadge.add_style_class_name('dbr-sysmon-pill-green');
+        } else if (isRear) {
+            this._camBadge.text = '后置';
+            this._camBadge.add_style_class_name('dbr-sysmon-pill-teal');
+        } else {
+            this._camBadge.text = '前置';
+            this._camBadge.add_style_class_name('dbr-sysmon-pill-blue');
+        }
+
+        this._camFrontBtn.remove_style_class_name('dbr-sysmon-mini-btn-blue');
+        this._camRearBtn.remove_style_class_name('dbr-sysmon-mini-btn-active');
+        if (isRear)
+            this._camRearBtn.add_style_class_name('dbr-sysmon-mini-btn-active');
+        else
+            this._camFrontBtn.add_style_class_name('dbr-sysmon-mini-btn-blue');
+
+        if (this._camFocusSection)
+            this._camFocusSection.visible = isRear && this._detailsExpanded;
+
+        for (const item of this._camFocusBtns) {
+            item.btn.remove_style_class_name('dbr-sysmon-focus-btn-active');
+            item.btn.remove_style_class_name('dbr-sysmon-focus-btn-muted');
+            if (isRear && item.value === this._camFocusVal)
+                item.btn.add_style_class_name('dbr-sysmon-focus-btn-active');
+        }
     }
 
     _loadGIcon(filename, fallbackName) {
@@ -476,7 +754,7 @@ class SysMonIndicator extends PanelMenu.Button {
         this._detailBlocks.push(memDetails);
         gridRow.add_child(memCard);
 
-        // 3. Live Network Card
+        // 3. Full-Width Live Network Card
         const netCard = new St.BoxLayout({vertical: true, x_expand: true, style_class: 'dbr-sysmon-card'});
         const netHdr = new St.BoxLayout({vertical: false, x_expand: true});
         const netTitleBox = new St.BoxLayout({vertical: false, style: 'spacing: 6px;', y_align: Clutter.ActorAlign.CENTER});
@@ -509,7 +787,7 @@ class SysMonIndicator extends PanelMenu.Button {
         netMid.add_child(txBox);
         netMid.add_child(new St.Widget({x_expand: true}));
 
-        this._netSpark = new St.DrawingArea({width: 112, height: 22});
+        this._netSpark = new St.DrawingArea({width: 112, height: 20});
         this._netSparkRepaintId = this._netSpark.connect('repaint', area => {
             this._drawSparkline(area, this._netHistory, [0.22, 0.74, 0.97], 65536);
         });
@@ -524,6 +802,98 @@ class SysMonIndicator extends PanelMenu.Button {
         netCard.add_child(netDetails);
         this._detailBlocks.push(netDetails);
         this._root.add_child(netCard);
+
+        // 3b. Compact Full-Width Camera Assistant Bar (Layout B)
+        const camCard = new St.BoxLayout({vertical: true, x_expand: true, style_class: 'dbr-sysmon-card dbr-sysmon-cam-card'});
+        const camTopRow = new St.BoxLayout({vertical: false, x_expand: true, style: 'spacing: 6px;'});
+        const camTitleBox = new St.BoxLayout({vertical: false, style: 'spacing: 6px;', y_align: Clutter.ActorAlign.CENTER});
+        camTitleBox.add_child(new St.Icon({
+            icon_name: 'camera-photo-symbolic',
+            icon_size: 13,
+            style: 'color: #38bdf8;',
+        }));
+        camTitleBox.add_child(new St.Label({text: '相机助手', style_class: 'dbr-sysmon-card-title'}));
+        this._camBadge = new St.Label({text: '前置', style_class: 'dbr-sysmon-pill-blue'});
+        camTitleBox.add_child(this._camBadge);
+        camTopRow.add_child(camTitleBox);
+        camTopRow.add_child(new St.Widget({x_expand: true}));
+
+        const camCtrlBox = new St.BoxLayout({vertical: false, style: 'spacing: 5px;', y_align: Clutter.ActorAlign.CENTER});
+        this._camFrontBtn = new St.Button({
+            style_class: 'dbr-sysmon-cam-btn dbr-sysmon-mini-btn dbr-sysmon-mini-btn-blue',
+            can_focus: true,
+            label: '前置',
+        });
+        this._camFrontBtn.connect('clicked', () => this._switchCameraLens('front'));
+
+        this._camRearBtn = new St.Button({
+            style_class: 'dbr-sysmon-cam-btn dbr-sysmon-mini-btn',
+            can_focus: true,
+            label: '后置',
+        });
+        this._camRearBtn.connect('clicked', () => this._switchCameraLens('rear'));
+
+        const openPanelBtn = new St.Button({
+            style_class: 'dbr-sysmon-cam-btn dbr-sysmon-mini-btn',
+            can_focus: true,
+            label: '调焦',
+        });
+        openPanelBtn.connect('clicked', () => {
+            this.menu.close();
+            this._spawnDetached(['/usr/local/bin/dbr-camera-panel']);
+        });
+
+        const openCamBtn = new St.Button({
+            style_class: 'dbr-sysmon-cam-btn dbr-sysmon-mini-btn',
+            can_focus: true,
+            label: '相机',
+        });
+        openCamBtn.connect('clicked', () => {
+            this.menu.close();
+            this._spawnDetached(['snapshot']);
+        });
+
+        camCtrlBox.add_child(this._camFrontBtn);
+        camCtrlBox.add_child(this._camRearBtn);
+        camCtrlBox.add_child(openPanelBtn);
+        camCtrlBox.add_child(openCamBtn);
+        camTopRow.add_child(camCtrlBox);
+        camCard.add_child(camTopRow);
+
+        // Rear focus presets row (auto-shows only when Rear is selected & details expanded)
+        this._camFocusSection = new St.BoxLayout({
+            vertical: false,
+            x_expand: true,
+            style_class: 'dbr-sysmon-details',
+            style: 'spacing: 8px;',
+            visible: false,
+        });
+        this._camFocusSection.add_child(new St.Label({
+            text: '后置对焦',
+            style_class: 'dbr-sysmon-kv-key',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        const camFocusRow = new St.BoxLayout({
+            vertical: false,
+            x_expand: true,
+            style: 'spacing: 5px;',
+        });
+        camFocusRow.layout_manager.homogeneous = true;
+        this._camFocusBtns = [];
+        for (const preset of CAM_FOCUS_PRESETS) {
+            const btn = new St.Button({
+                style_class: 'dbr-sysmon-focus-btn',
+                x_expand: true,
+                can_focus: true,
+                label: preset.label,
+            });
+            btn.connect('clicked', () => this._applyRearFocusPreset(preset.label, preset.value));
+            camFocusRow.add_child(btn);
+            this._camFocusBtns.push({btn, value: preset.value, label: preset.label});
+        }
+        this._camFocusSection.add_child(camFocusRow);
+        camCard.add_child(this._camFocusSection);
+        this._root.add_child(camCard);
 
         // 4. Battery & Power Card
         const batCard = new St.BoxLayout({vertical: true, x_expand: true, style_class: 'dbr-sysmon-card'});
@@ -556,6 +926,34 @@ class SysMonIndicator extends PanelMenu.Button {
         this._batThermLabel = new St.Label({text: '● 温控正常', style_class: 'dbr-sysmon-summary dbr-sysmon-ok-text'});
         batSubRow.add_child(this._batThermLabel);
         batCard.add_child(batSubRow);
+
+        this._batBypassRow = new St.BoxLayout({
+            vertical: false,
+            x_expand: true,
+            style_class: 'dbr-sysmon-bypass-row',
+            visible: false,
+        });
+        this._batBypassRow.layout_manager.homogeneous = true;
+
+        this._batBypassBtn = new St.Button({
+            style_class: 'dbr-sysmon-mini-btn',
+            x_expand: true,
+            can_focus: true,
+            label: '⚡ 旁路直供',
+        });
+        this._batBypassBtn.connect('clicked', () => this._onToggleBypassClicked());
+
+        this._batLimitBtn = new St.Button({
+            style_class: 'dbr-sysmon-mini-btn',
+            x_expand: true,
+            can_focus: true,
+            label: '充电上限：关',
+        });
+        this._batLimitBtn.connect('clicked', () => this._onCycleLimitClicked());
+
+        this._batBypassRow.add_child(this._batBypassBtn);
+        this._batBypassRow.add_child(this._batLimitBtn);
+        batCard.add_child(this._batBypassRow);
 
         const batDetails = new St.BoxLayout({vertical: true, style_class: 'dbr-sysmon-details'});
         this._kvBatSample = makeKvRow('电芯采样');
@@ -602,6 +1000,8 @@ class SysMonIndicator extends PanelMenu.Button {
             this._detailsExpanded = !this._detailsExpanded;
             for (const blk of this._detailBlocks)
                 blk.visible = this._detailsExpanded;
+            if (this._camFocusSection)
+                this._camFocusSection.visible = this._camIsRear && this._detailsExpanded;
             this._toggleDetailsBtn.label = this._detailsExpanded
                 ? '∧  收起详细参数'
                 : '∨  展开详细参数';
@@ -642,6 +1042,10 @@ class SysMonIndicator extends PanelMenu.Button {
         if (this._refreshAnimTimerId) {
             GLib.source_remove(this._refreshAnimTimerId);
             this._refreshAnimTimerId = 0;
+        }
+        if (this._bypassRefreshTimerId) {
+            GLib.source_remove(this._bypassRefreshTimerId);
+            this._bypassRefreshTimerId = 0;
         }
         this._refreshBtn.add_style_class_name('dbr-sysmon-refresh-spinning');
         this._refreshIcon.remove_all_transitions();
@@ -750,6 +1154,8 @@ class SysMonIndicator extends PanelMenu.Button {
             createRoundedRectPath(cr, 0, 0, fillW, h, r);
             if (tone === 'blue')
                 cr.setSourceRGBA(0.22, 0.74, 0.97, 0.96);
+            else if (tone === 'teal')
+                cr.setSourceRGBA(0.18, 0.83, 0.75, 0.96);
             else if (tone === 'amber')
                 cr.setSourceRGBA(0.96, 0.62, 0.04, 0.96);
             else if (tone === 'red')
@@ -1094,7 +1500,7 @@ class SysMonIndicator extends PanelMenu.Button {
         this._kvMemShmem.valLabel.text = formatKiB(mem.shmem);
         this._kvMemAvail.valLabel.text = `${formatKiB(mem.avail)} / ${formatKiB(mem.swapUsed)}`;
 
-        // --- Network Card ---
+        // --- Network Card & Camera Assistant Bar ---
         const isWifi = net.iface.startsWith('wl');
         this._netBadge.text = isWifi ? 'Wi-Fi' : (net.iface.startsWith('usb') ? 'USB' : net.iface);
         this._netRxLabel.text = formatRate(net.rxRate);
@@ -1105,6 +1511,7 @@ class SysMonIndicator extends PanelMenu.Button {
         }
         this._kvNetIface.valLabel.text = `${net.iface} · ${this._activeIp}`;
         this._netSpark.queue_repaint();
+        this._refreshCameraUi();
 
         // --- Battery & Power Card ---
         const cap = readInt(`${BAT_FG_DIR}/capacity`, 0);
@@ -1112,46 +1519,134 @@ class SysMonIndicator extends PanelMenu.Button {
         const iNow = readInt(`${BAT_FG_DIR}/current_now`, 0) / 1e6; // + charging, - discharging
         const status = readText(`${BAT_FG_DIR}/status`) || '';
         const chgOnline = readText(BAT_CHG_ONLINE) === '1';
+        const bp = readBypassStatus();
+        this._lastBypass = bp;
         const usbType = readText(`${TCPM_DIR}/usb_type`) || '';
         const tcpmV = readInt(`${TCPM_DIR}/voltage_now`, 0) / 1e6;
         const tcpmI = readInt(`${TCPM_DIR}/current_now`, 0) / 1e6;
         const watts = vNow * iNow;
         const absW = Math.abs(watts);
-        const isCharging = status === 'Charging' || (chgOnline && iNow > 0.05);
-        const isFull = status === 'Full';
+        const isFull = status === 'Full' || (bp && bp.active && bp.mode === 'full');
+        const isBypass = chgOnline && (
+            (bp && bp.ready && bp.active && !isFull) ||
+            (!bp && status === 'Not charging')
+        );
+        const isCharging = !isBypass && (status === 'Charging' || (chgOnline && !isFull && iNow > 0.05));
         const isFast = isCharging && (tcpmV >= 8.5 || tcpmV * tcpmI >= 15 || usbType.includes('[PD_PPS]'));
 
         this._batTitleLabel.text = `电池供电 · ${cap}%`;
-        this._batIcon.icon_name = isFull
+        this._batIcon.icon_name = (isFull || isBypass)
             ? 'battery-full-charged-symbolic'
             : (isCharging ? 'battery-full-charging-symbolic' : 'battery-good-symbolic');
-        this._batIcon.set_style(`color: ${isFast ? '#38bdf8' : (cap <= 20 && !isCharging ? '#f59e0b' : '#34d399')};`);
+        this._batIcon.set_style(
+            `color: ${isBypass ? '#2dd4bf' : (isFast ? '#38bdf8' : (cap <= 20 && !isCharging ? '#f59e0b' : '#34d399'))};`
+        );
 
         this._batFrac = cap / 100.0;
-        this._batTone = isFast ? 'blue' : (cap <= 15 && !isCharging ? 'red' : (cap <= 25 && !isCharging ? 'amber' : 'green'));
+        this._batTone = isBypass
+            ? 'teal'
+            : (isFast ? 'blue' : (cap <= 15 && !isCharging ? 'red' : (cap <= 25 && !isCharging ? 'amber' : 'green')));
         this._batBarArea.queue_repaint();
 
         this._batPowerBadge.remove_style_class_name('dbr-sysmon-pill-blue');
         this._batPowerBadge.remove_style_class_name('dbr-sysmon-pill-green');
         this._batPowerBadge.remove_style_class_name('dbr-sysmon-pill-amber');
-        if (isFull) {
-            this._batPowerBadge.text = '已充满';
+        this._batPowerBadge.remove_style_class_name('dbr-sysmon-pill-teal');
+        if (isBypass) {
+            if (bp && bp.mode === 'pending_off') {
+                this._batPowerBadge.text = `恢复充电 (${bp.cooldownS}s)`;
+                this._batPowerBadge.add_style_class_name('dbr-sysmon-pill-amber');
+            } else if (bp && bp.mode === 'limit') {
+                this._batPowerBadge.text = `限充直供 · ${bp.limitPct}%`;
+                this._batPowerBadge.add_style_class_name('dbr-sysmon-pill-teal');
+            } else if (bp && bp.mode === 'guard') {
+                this._batPowerBadge.text = '温压保护停充';
+                this._batPowerBadge.add_style_class_name('dbr-sysmon-pill-amber');
+            } else {
+                this._batPowerBadge.text = '旁路直供中';
+                this._batPowerBadge.add_style_class_name('dbr-sysmon-pill-teal');
+            }
+        } else if (isFull) {
+            this._batPowerBadge.text = '已充满 · 直供';
             this._batPowerBadge.add_style_class_name('dbr-sysmon-pill-green');
         } else if (isCharging) {
-            this._batPowerBadge.text = `充电 +${absW.toFixed(1)} W`;
-            this._batPowerBadge.add_style_class_name(isFast ? 'dbr-sysmon-pill-blue' : 'dbr-sysmon-pill-green');
+            if (bp && bp.mode === 'pending_on') {
+                this._batPowerBadge.text = `待切旁路 (${bp.cooldownS}s)`;
+                this._batPowerBadge.add_style_class_name('dbr-sysmon-pill-amber');
+            } else {
+                this._batPowerBadge.text = `充电 +${absW.toFixed(1)} W`;
+                this._batPowerBadge.add_style_class_name(isFast ? 'dbr-sysmon-pill-blue' : 'dbr-sysmon-pill-green');
+            }
         } else {
             this._batPowerBadge.text = `功耗 ${absW.toFixed(1)} W`;
             this._batPowerBadge.add_style_class_name(absW >= 10 ? 'dbr-sysmon-pill-amber' : 'dbr-sysmon-pill-green');
         }
 
         const etaText = formatDuration(this._upowerEtaSec);
-        if (isFull)
-            this._batEtaLabel.text = '已充满 · 外接供电中';
-        else if (isCharging)
-            this._batEtaLabel.text = etaText ? `充电中 · 约 ${etaText}充满` : '正在充电';
-        else
+        if (isBypass) {
+            if (bp && bp.mode === 'limit')
+                this._batEtaLabel.text = `外接直供中 · ≤${bp.limitPct - 5}% 自动回充`;
+            else if (bp && bp.mode === 'pending_off')
+                this._batEtaLabel.text = `冷却倒计时 ${bp.cooldownS}s 后自动恢复充电`;
+            else
+                this._batEtaLabel.text = '硬件旁路直供中 · 电芯零循环';
+        } else if (isFull) {
+            this._batEtaLabel.text = '已充满 · 外接旁路直供中';
+        } else if (isCharging) {
+            if (bp && bp.mode === 'low_batt')
+                this._batEtaLabel.text = '电量 ≤20% 触发保底回充';
+            else if (bp && bp.mode === 'pending_on')
+                this._batEtaLabel.text = `冷却倒计时 ${bp.cooldownS}s 后切入旁路`;
+            else
+                this._batEtaLabel.text = etaText ? `充电中 · 约 ${etaText}充满` : '正在充电';
+        } else {
             this._batEtaLabel.text = etaText ? `约 ${etaText}剩余` : '电池供电中';
+        }
+
+        // Update bypass control buttons when kernel bypass interface is present
+        if (bp && bp.ready) {
+            this._batBypassRow.visible = true;
+            this._batBypassBtn.remove_style_class_name('dbr-sysmon-mini-btn-active');
+            this._batBypassBtn.remove_style_class_name('dbr-sysmon-mini-btn-warn');
+            if (bp.bypassEn) {
+                if (bp.lowBatt && chgOnline) {
+                    this._batBypassBtn.label = '⚡ 旁路(低电保底)';
+                    this._batBypassBtn.add_style_class_name('dbr-sysmon-mini-btn-warn');
+                } else if (bp.mode === 'pending_on') {
+                    this._batBypassBtn.label = `⚡ 旁路(${bp.cooldownS}s)`;
+                    this._batBypassBtn.add_style_class_name('dbr-sysmon-mini-btn-warn');
+                } else {
+                    this._batBypassBtn.label = '⚡ 旁路直供：开';
+                    this._batBypassBtn.add_style_class_name('dbr-sysmon-mini-btn-active');
+                }
+            } else if (bp.mode === 'pending_off') {
+                this._batBypassBtn.label = `⚡ 恢复中(${bp.cooldownS}s)`;
+                this._batBypassBtn.add_style_class_name('dbr-sysmon-mini-btn-warn');
+            } else if (bp.active && chgOnline) {
+                // Hardware bypass is actually active (auto-triggered by charge limit or full charge)
+                if (bp.mode === 'limit')
+                    this._batBypassBtn.label = '⚡ 旁路直供：自动';
+                else if (bp.mode === 'full')
+                    this._batBypassBtn.label = '⚡ 旁路直供：满电';
+                else
+                    this._batBypassBtn.label = '⚡ 旁路直供：生效';
+                this._batBypassBtn.add_style_class_name('dbr-sysmon-mini-btn-active');
+            } else {
+                this._batBypassBtn.label = '⚡ 旁路直供：关';
+            }
+
+            this._batLimitBtn.remove_style_class_name('dbr-sysmon-mini-btn-active');
+            if (bp.limitPct > 0) {
+                this._batLimitBtn.label = bp.limitAct
+                    ? `● 限充：${bp.limitPct}% ✓`
+                    : `● 限充：${bp.limitPct}%`;
+                this._batLimitBtn.add_style_class_name('dbr-sysmon-mini-btn-active');
+            } else {
+                this._batLimitBtn.label = '○ 限充：关';
+            }
+        } else {
+            this._batBypassRow.visible = false;
+        }
 
         const boardT = pmicTemp !== null ? Math.round(pmicTemp) : (gpuTemp !== null ? Math.round(gpuTemp) : null);
         const hot = (cpuTemp !== null && cpuTemp >= 70) || (boardT !== null && boardT >= 58) || throttlePct < 95;
@@ -1161,17 +1656,23 @@ class SysMonIndicator extends PanelMenu.Button {
         this._batThermLabel.text = `${hot ? '● 温控限频' : '● 温控正常'}${boardT !== null ? ` · 电源 ${boardT}°C` : ''}`;
 
         const sign = iNow >= 0 ? '+' : '';
-        this._kvBatSample.valLabel.text = `${vNow.toFixed(2)} V · ${sign}${iNow.toFixed(2)} A`;
+        const curText = Math.abs(iNow) < 0.05
+            ? `${Math.round(iNow * 1000)} mA`
+            : `${sign}${iNow.toFixed(2)} A`;
+        this._kvBatSample.valLabel.text = `${vNow.toFixed(2)} V · ${curText}`;
         let proto = '电池放电';
         if (isCharging || chgOnline) {
             if (usbType.includes('[PD_PPS]'))
-                proto = 'USB-C PPS';
+                proto = `USB-C PD ${tcpmV >= 8.5 ? Math.round(tcpmV) + 'V' : 'PPS'}`.trim();
             else if (usbType.includes('[PD]'))
                 proto = `USB-C PD ${tcpmV >= 8.5 ? Math.round(tcpmV) + 'V' : ''}`.trim();
             else
                 proto = 'USB-C 供电';
         }
-        this._kvBatPower.valLabel.text = `电芯 ${watts >= 0 ? '+' : ''}${watts.toFixed(1)} W · ${proto}`;
+        if (isBypass || (isFull && chgOnline && absW < 0.1))
+            this._kvBatPower.valLabel.text = `电芯 ~0 W · ${proto} 直供`;
+        else
+            this._kvBatPower.valLabel.text = `电芯 ${watts >= 0 ? '+' : ''}${watts.toFixed(1)} W · ${proto}`;
         this._kvBatThrottle.valLabel.text = `CPU ${cpuTemp !== null ? Math.round(cpuTemp) + '°C' : '--'} · 限幅 ${throttlePct}% · ${hot ? '降频' : '正常'}`;
 
         // --- Hardware & System Card ---
@@ -1212,6 +1713,10 @@ class SysMonIndicator extends PanelMenu.Button {
         if (this._refreshAnimTimerId) {
             GLib.source_remove(this._refreshAnimTimerId);
             this._refreshAnimTimerId = 0;
+        }
+        if (this._bypassRefreshTimerId) {
+            GLib.source_remove(this._bypassRefreshTimerId);
+            this._bypassRefreshTimerId = 0;
         }
         if (this._openStateId) {
             this.menu.disconnect(this._openStateId);
