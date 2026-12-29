@@ -193,6 +193,7 @@
 │   ├── camera-fixes/                 # CAMSS/CCI/S5K3L6 内核补丁 + libcamera 0.7.0 SoftISP 补丁
 │   ├── no-dpms/                      # dbr-no-dpms.c + Makefile (拦截 gsd-power 双 DSI DPMS 关屏)
 │   ├── stylus-cursor/                # dbr-stylus-cursor.c + Makefile (隐藏 Mutter 50 残留手写笔箭头)
+│   ├── es7243e-fix/                  # es7243e.c + Makefile (SM8250 gpio159 EGPIO 麦克风认领与 ALSA 增益修复)
 │   └── tfa9874-fix/                  # dbr-tfa9874.c + dbr-tfa9874-tables.h
 ├── firmware/
 │   └── README.txt                    # 9008 Loader / ABL 放置说明（仓库不含闭源二进制）
@@ -201,6 +202,7 @@
 │   ├── 01_edl_probe_and_backup.sh
 │   ├── 02_prepare_unlock_abl.sh
 │   ├── 99_edl_restore_harmonyos.sh
+│   ├── install-all-on-tablet.sh      # 平板端一键全自动部署脚本（对齐 Release v1.0.4，支持 --dry-run / --skip-bypass）
 │   └── patch_gjsosk.py               # GJS 屏幕键盘全量简体中文汉化 + 68 键布局 + 防连发泄漏补丁
 └── rootfs-overlay/                   # 平板 Ubuntu 端自定义配置、服务与扩展
     ├── etc/
@@ -229,25 +231,26 @@
 
 ---
 
-## Release 产物下载总表（推荐直接下载最新整合版 `v1.0.3`）
+## Release 产物下载总表（推荐直接下载最新整合版 `v1.0.4`）
 
-所有预编译二进制均已整合进 **[Release `v1.0.3`](https://github.com/mistao-ai/huawei-matepad11-2023-dbr-w10-linux/releases/tag/v1.0.3)**（已去重、目录层级统一，使用独立文件名 `SHA256SUMS-v1.0.3.txt` 校验）：
+所有预编译二进制均已整合进 **[Release `v1.0.4`](https://github.com/mistao-ai/huawei-matepad11-2023-dbr-w10-linux/releases/tag/v1.0.4)**（已去重、目录层级统一，使用独立文件名 `SHA256SUMS-v1.0.4.txt` 校验）：
 
 | 文件名 | 用途 | 解压 / 刷入目标 | SHA-256 |
 | :--- | :--- | :--- | :--- |
 | `dbr-w10-fcam-memfix.itb` | Linux 6.12.0 稳定版 FIT 内核（含内存黑洞修复与前摄） | 刷入 `reserved3`（`sda13`） | `4e00b270e66e274f658b334795af6df6fe417934ece59bcd1a950dd640ba9370` |
 | `u-boot.bin` | 原版无美化 U-Boot v2026.10（修正型号 `DBR-W10`） | 用原厂 `recovery.img` 封装后刷入 `recovery` | `50ac10b6850fe4ec0e6d1e9b6db9b0df492d6cdbc30032a7cf1c858c8e4fe92c` |
 | `modules-6.12.0.tar.gz` | 主线 6.12.0 基础内核模块（顶层含 `6.12.0/`） | `tar -xzf ... -C /usr/lib/modules/` | `a65a0f50b3c29ca8d001a580ec7295f2f02833de81e70fc2b17a2f97cb87573e` |
-| `dbr-w10-all-extra-modules-6.12.0-v1.0.3.tar.gz` | 全部 8 个自编译/修复模块整合去重包 | `tar -xzf ... -C /usr/lib/modules/6.12.0/` | `70460fc70758d22ed5237ffac0a61e25d8afe6fcf6632ef300e84816ef15ce89` |
+| `dbr-w10-all-extra-modules-6.12.0-v1.0.4.tar.gz` | 全部 **10 个**自编译/修复模块整合去重包（新增 `es7243e.ko` EGPIO 麦克风修复 + `dby-chg.ko` 硬件旁路直供） | `tar -xzf ... -C /usr/lib/modules/6.12.0/` | `eeaeb38ba56a35f7b6cf499960cfb66a11c9868bc4a5f747e05d79367e97b9e7` |
 | `dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz` | Ubuntu 26.04 `libcamera 0.7.0` 已签名 SoftISP 补丁与双摄调色表 | `tar -xzf ... -C /` | `d34f293ed887dac327fbb2c3395272064d4470e8635cd79f2c74efbd02012071` |
-| `SHA256SUMS-v1.0.3.txt` | 以上 5 个文件的统一 SHA-256 校验清单 | `sha256sum -c SHA256SUMS-v1.0.3.txt` | — |
+| `dbr-w10-hexagonrpcd-slpi-arm64.tar.gz` | 开源补丁版 `dbr-hexagonrpcd` + `libhexagonrpc.so.0.5`（支持可写 overlay；不含闭源 `persist` 校准） | `tar -xzf ... -C /` | `13262b0378f415a5d45789f6a88b45b087e4ac63bbab6093768b9bb2096a903b` |
+| `SHA256SUMS-v1.0.4.txt` | 以上 6 个文件的统一 SHA-256 校验清单 | `sha256sum -c SHA256SUMS-v1.0.4.txt` | — |
 
 ---
 
 ## 快速上手指南
 
 > [!TIP]
-> **给 AI 编程助手用户**：Clone 本仓库并下载 Release `v1.0.3` 后，直接让 AI 先阅读根目录的 **`AGENTS.md`** 即可按安全红线与固定流程操作。
+> **给 AI 编程助手用户**：Clone 本仓库并下载 Release `v1.0.4` 后，直接让 AI 先阅读根目录的 **`AGENTS.md`** 即可按安全红线与固定流程操作。
 
 ### 一、准备宿主环境并完成 9008 全量备份（支持 macOS / Linux，刷机前强制步骤）
 1. 按 [`tools/README.md`](tools/README.md) 安装 `bkerler/edl` 与 `adb` / `fastboot`；自行准备 SM8250 签名 Firehose Loader 并放入 `firmware/` 目录（详见 [`firmware/README.txt`](firmware/README.txt)）。
@@ -265,24 +268,41 @@
 3. 在 `userdata` 分区格式化并部署 Ubuntu 26.04 LTS ARM64 根文件系统。
 
 ### 三、目标系统依赖、内核模块与服务部署（在平板上执行）
+
+> [!TIP]
+> **推荐：一条命令全自动一键部署（对齐 Release `v1.0.4`）**  
+> 在平板 Ubuntu 26.04 桌面终端里，将 Release `v1.0.4` 下载到 `./release-v1.0.4/` 后，以**普通桌面用户（勿加 `sudo`）**运行：
+> ```bash
+> # 可先 --dry-run 预览全部动作，确认无误后去掉 --dry-run 正式执行：
+> ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.0.4 --dry-run
+> ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.0.4
+> ```
+> 该脚本会自动校验 `SHA256SUMS-v1.0.4.txt`、安装依赖并加入 `video/input/plugdev` 组、**先自动备份原版 `dby-chg.ko` 至 `/usr/lib/modules/6.12.0/backup-orig/`** 再解压全部 10 个修复模块（如需暂不启用旁路驱动可加 `--skip-bypass`）、安装 SoftISP 与 `dbr-hexagonrpcd`、编译两个轻量 `.so` 拦截库、合并 `rootfs-overlay/`、启用扩展/服务并禁用不稳定 `s2idle`，最后自动打印验收清单。如需手动逐步执行，可参考下方分步命令：
+
 1. 安装 Ubuntu 26.04 运行依赖并将桌面用户加入 `video`、`input`、`plugdev` 组（`plugdev` 用于免 sudo 切换旁路直供/限充，加组后需重新登录生效）：
    ```bash
    sudo apt update
-   sudo apt install -y python3-dbus python3-gi gir1.2-adw-1 gir1.2-dbusmenu-glib-0.4 \
-     gstreamer1.0-pipewire gstreamer1.0-plugins-good v4l-utils i2c-tools
+   sudo apt install -y build-essential gettext iw i2c-tools v4l-utils \
+     python3-dbus python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 \
+     gir1.2-dbusmenu-glib-0.4 gir1.2-gstreamer-1.0 \
+     gstreamer1.0-pipewire gstreamer1.0-plugins-good
    sudo usermod -aG video,input,plugdev "$USER"
    ```
-2. 按顺序解压 `v1.0.3` 内核模块与 `libcamera` 偏色修复包（**基础包解压到 `/usr/lib/modules/`，整合修复包解压到 `/usr/lib/modules/6.12.0/`**，精确覆盖无重复）：
+2. 按顺序解压 `v1.0.4` 内核模块与 `libcamera` 偏色修复包（**先备份原版 `dby-chg.ko` 再覆盖整合修复包**，精确覆盖无重复）：
    ```bash
-   sha256sum -c SHA256SUMS-v1.0.3.txt
+   sha256sum -c SHA256SUMS-v1.0.4.txt
    sudo tar -xzf modules-6.12.0.tar.gz -C /usr/lib/modules/
-   sudo tar -xzf dbr-w10-all-extra-modules-6.12.0-v1.0.3.tar.gz -C /usr/lib/modules/6.12.0/
+   sudo install -d /usr/lib/modules/6.12.0/backup-orig
+   sudo cp -a /usr/lib/modules/6.12.0/kernel/drivers/power/supply/dby-chg.ko /usr/lib/modules/6.12.0/backup-orig/dby-chg.ko
+   sudo tar -xzf dbr-w10-all-extra-modules-6.12.0-v1.0.4.tar.gz -C /usr/lib/modules/6.12.0/
    sudo depmod -a 6.12.0
    # 检查确认无重复模块警告：
-   depmod -av 6.12.0 2>&1 | grep -i -E 'duplicate|warning' || echo "depmod clean"
+   depmod -nv 6.12.0 2>&1 | grep -i -E 'duplicate|warning' || echo "depmod clean"
 
    # Ubuntu 26.04 (libcamera 0.7.0-1ubuntu2) 直接安装偏色补丁与调色表：
    sudo tar -xzf dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz -C /
+   # 可选：安装开源补丁版 dbr-hexagonrpcd（需另从本机 persist 只读提取传感器校准表至 /var/lib/dbr-sensors）
+   sudo tar -xzf dbr-w10-hexagonrpcd-slpi-arm64.tar.gz -C / && sudo ldconfig
    ```
 3. 合并 `rootfs-overlay/`、安装 GNOME 扩展、禁用不稳定 `s2idle` 并启用全部服务：
    ```bash

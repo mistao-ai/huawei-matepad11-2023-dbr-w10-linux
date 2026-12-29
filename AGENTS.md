@@ -23,38 +23,50 @@
 8. **严禁未经「只读长时遥测 + 单测 + ABI 校验」直接修改 PM8150B 充电/旁路驱动或盲写 PMIC 寄存器！**
    - 任何涉及 `dby-chg` / PM8150B 供电路径的改动、参数调整或跨批次移植，**必须先阅读并严格执行 [`docs/DBR-W10_PM8150B旁路充电验证与开发记录.md`](docs/DBR-W10_PM8150B旁路充电验证与开发记录.md) 中的六阶段验证路径**（详见下文第 3 节），严禁跳步！
 
-## 2. 一键复用部署流程（对齐 `v1.0.3` 整合版）
+## 2. 一键复用部署流程（对齐 `v1.0.4` 整合版）
 
 在用户已按 `tools/README.md` 装好 `bkerler/edl` 与 `platform-tools`、自行获取适配的 Firehose/解锁 ABL 并完成 `01_edl_probe_and_backup.sh backup` 的前提下：
 
-1. **下载本仓库 GitHub Release `v1.0.3`（全量整合版）产物并校验**：
+1. **下载本仓库 GitHub Release `v1.0.4`（全量整合版）产物并校验**：
    - `dbr-w10-fcam-memfix.itb`（主线 6.12.0 稳定版 FIT 镜像，面向 `190` 面板 + `ILITEK_TDDI` 触控，含 OTG + 前摄 HI846 + 内存黑洞修复 + GPU 587 MHz 封顶）
    - `u-boot.bin`（原版无美化 U-Boot v2026.10，已修正设备型号为 `Huawei MatePad 11 (DBR-W10)`，`noabort` 防误触）
    - `modules-6.12.0.tar.gz`（基础 6.12.0 内核模块，顶层为 `6.12.0/`）
-   - `dbr-w10-all-extra-modules-6.12.0-v1.0.3.tar.gz`（去重整合的全部 8 个自定义/修复 `.ko`：`dbr_pen_probe.ko` v4、`fp5510.ko`、`hi846.ko`、`s5k3l6.ko`、`v4l2loopback.ko`、`snd-soc-dbr-tfa9874.ko`、`qcom-camss.ko`、`i2c-qcom-cci.ko`）
+   - `dbr-w10-all-extra-modules-6.12.0-v1.0.4.tar.gz`（去重整合的全部 **10 个**自定义/修复 `.ko`：`dbr_pen_probe.ko` v4、`fp5510.ko`、`hi846.ko`、`s5k3l6.ko`、`v4l2loopback.ko`、`snd-soc-dbr-tfa9874.ko`、`es7243e.ko` [EGPIO159 麦克风修复]、`qcom-camss.ko`、`i2c-qcom-cci.ko`、`dby-chg.ko` [PM8150B 旁路直供与限充]）
    - `dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz`（Ubuntu 26.04 `libcamera 0.7.0-1ubuntu2` 已签名 SoftISP 补丁库 + 双摄 5 色温 `hi846.yaml` / `s5k3l6.yaml`）
-   - 先运行 `sha256sum -c SHA256SUMS-v1.0.3.txt` 全部校验通过。
+   - `dbr-w10-hexagonrpcd-slpi-arm64.tar.gz`（开源补丁版 `dbr-hexagonrpcd` + `libhexagonrpc.so.0.5`，不含闭源 `persist` 校准）
+   - 先运行 `sha256sum -c SHA256SUMS-v1.0.4.txt` 全部校验通过。
 
 2. **底层引导与系统安装**：
    - 按 `docs/DBR-W10_刷机与备份操作手册.md` 通过 9008 刷入解锁 ABL → 用本机原厂 `recovery.img` 封装 `u-boot.bin` 后通过 Fastboot 刷入 `recovery` 与 `recovery_vbmeta` → 将 `dbr-w10-fcam-memfix.itb` 刷入 `reserved3` → 在 `userdata` 部署 Ubuntu 26.04 ARM64 rootfs。
 
-3. **目标系统依赖与用户组（在平板上执行）**：
+3. **平板端一键全自动部署（推荐）**：
+   - 将上述 Release `v1.0.4` 产物放入仓库目录 `./release-v1.0.4/`，以**普通桌面用户**在平板执行：
+   ```bash
+   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.0.4 --dry-run
+   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.0.4
+   ```
+   - 该脚本会自动完成依赖安装、`video/input/plugdev` 加组、**备份原版 `dby-chg.ko` 至 `backup-orig/`**、解压 10 个修复模块、安装 SoftISP / `dbr-hexagonrpcd`、编译 `libdbr-no-dpms.so` 与 `libdbr-stylus-cursor.so`、合并 `rootfs-overlay/`、启用扩展与服务并禁用 `s2idle`（且绝不在线重启 `systemd-logind`）。如需暂保留原版充电模块，可传 `--skip-bypass`；若需手动分步部署，见下方命令：
+
+4. **手动分步参考（与一键脚本等价）**：
    ```bash
    sudo apt update
-   sudo apt install -y python3-dbus python3-gi gir1.2-adw-1 gir1.2-dbusmenu-glib-0.4 \
-     gstreamer1.0-pipewire gstreamer1.0-plugins-good v4l-utils i2c-tools
+   sudo apt install -y build-essential gettext iw i2c-tools v4l-utils \
+     python3-dbus python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 \
+     gir1.2-dbusmenu-glib-0.4 gir1.2-gstreamer-1.0 \
+     gstreamer1.0-pipewire gstreamer1.0-plugins-good
    sudo usermod -aG video,input,plugdev "$USER"
-   ```
 
-4. **部署内核模块、SoftISP 补丁与 `rootfs-overlay`**：
-   ```bash
-   # 注意解压目标路径：基础包到 /usr/lib/modules/，整合修复包到 /usr/lib/modules/6.12.0/（精确覆盖无重复）
+   # 注意解压目标路径：基础包到 /usr/lib/modules/，先备份原版 dby-chg.ko，再解压 v1.0.4 整合修复包到 /usr/lib/modules/6.12.0/
    sudo tar -xzf modules-6.12.0.tar.gz -C /usr/lib/modules/
-   sudo tar -xzf dbr-w10-all-extra-modules-6.12.0-v1.0.3.tar.gz -C /usr/lib/modules/6.12.0/
+   sudo install -d /usr/lib/modules/6.12.0/backup-orig
+   sudo cp -a /usr/lib/modules/6.12.0/kernel/drivers/power/supply/dby-chg.ko /usr/lib/modules/6.12.0/backup-orig/dby-chg.ko
+   sudo tar -xzf dbr-w10-all-extra-modules-6.12.0-v1.0.4.tar.gz -C /usr/lib/modules/6.12.0/
    sudo depmod -a 6.12.0
 
    # 仅针对 Ubuntu 26.04 libcamera 0.7.0-1ubuntu2；其他版本请用 drivers/camera-fixes/libcamera-patch/ 源码编译
    sudo tar -xzf dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz -C /
+   # 开源补丁版 dbr-hexagonrpcd（用户另从本机 persist 只读提取校准文件至 /var/lib/dbr-sensors）
+   sudo tar -xzf dbr-w10-hexagonrpcd-slpi-arm64.tar.gz -C / && sudo ldconfig
 
    # 编译安装防双 DSI DPMS 错相拦截库 libdbr-no-dpms.so & 隐藏 Mutter 50 手写笔残留箭头拦截库 libdbr-stylus-cursor.so
    make -C drivers/no-dpms && sudo make -C drivers/no-dpms install
@@ -108,7 +120,7 @@
 
 5. **验收检查清单**：
    - `cat /proc/device-tree/model` 显示 `HUAWEI MatePad 11 (2023) DBR-W10`；
-   - `depmod -av 6.12.0 2>&1 | grep -i duplicate` 无重复模块警告，`modinfo -n hi846 s5k3l6 fp5510 dbr_pen_probe v4l2loopback snd-soc-dbr-tfa9874` 均指向单一正确路径；
+   - `depmod -nv 6.12.0 2>&1 | grep -i duplicate` 无重复模块警告，`modinfo -n hi846 s5k3l6 fp5510 dbr_pen_probe v4l2loopback snd-soc-dbr-tfa9874 es7243e qcom-camss i2c-qcom-cci dby-chg` 均指向单一正确路径；
    - `iw dev wlp1s0 get power_save` 显示 `Power save: off`；
    - `dmesg | grep -E 'HI846|dbr_pen_probe|tfa9874'` 确认前摄、触控/手写笔与功放全部加载正常；
    - `v4l2-ctl --list-devices` 可见 `MatePad Front Camera (/dev/video20)` 与 `MatePad Rear Camera (/dev/video21)`；
