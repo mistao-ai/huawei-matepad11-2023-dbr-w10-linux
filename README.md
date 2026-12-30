@@ -249,26 +249,26 @@
 
 ---
 
-## Release 产物下载总表（推荐直接下载最新整合版 `v1.0.4`）
+## Release 产物下载总表（推荐直接下载最新整合版 `v1.1.0`）
 
-所有预编译二进制均已整合进 **[Release `v1.0.4`](https://github.com/mistao-ai/huawei-matepad11-2023-dbr-w10-linux/releases/tag/v1.0.4)**（已去重、目录层级统一，使用独立文件名 `SHA256SUMS-v1.0.4.txt` 校验）：
+所有预编译二进制均已整合进 **[Release `v1.1.0`](https://github.com/mistao-ai/huawei-matepad11-2023-dbr-w10-linux/releases/tag/v1.1.0)**（全量自包含、已去重、目录层级统一，使用独立文件名 `SHA256SUMS-v1.1.0.txt` 校验）：
 
 | 文件名 | 用途 | 解压 / 刷入目标 | SHA-256 |
 | :--- | :--- | :--- | :--- |
-| `dbr-w10-fcam-memfix.itb` | Linux 6.12.0 稳定版 FIT 内核（含内存黑洞修复与前摄） | 刷入 `reserved3`（`sda13`） | `4e00b270e66e274f658b334795af6df6fe417934ece59bcd1a950dd640ba9370` |
+| `dbr-w10-phase3c-s2idle.itb` | Linux 6.12.0 阶段 3c 深度睡眠版 FIT 内核（含内存黑洞修复、前摄、阶段 2d 真 DPMS 与 `0008..0015` 真 `s2idle` 全套补丁） | 刷入 `reserved3`（`sda13`） | `0187dab2a4c796db99d1b1a6ae11e876e7b61e921920fe9e8e34fe9febb06561` |
 | `u-boot.bin` | 原版无美化 U-Boot v2026.10（修正型号 `DBR-W10`） | 用原厂 `recovery.img` 封装后刷入 `recovery` | `50ac10b6850fe4ec0e6d1e9b6db9b0df492d6cdbc30032a7cf1c858c8e4fe92c` |
 | `modules-6.12.0.tar.gz` | 主线 6.12.0 基础内核模块（顶层含 `6.12.0/`） | `tar -xzf ... -C /usr/lib/modules/` | `a65a0f50b3c29ca8d001a580ec7295f2f02833de81e70fc2b17a2f97cb87573e` |
-| `dbr-w10-all-extra-modules-6.12.0-v1.0.4.tar.gz` | 全部 **10 个**自编译/修复模块整合去重包（新增 `es7243e.ko` EGPIO 麦克风修复 + `dby-chg.ko` 硬件旁路直供） | `tar -xzf ... -C /usr/lib/modules/6.12.0/` | `eeaeb38ba56a35f7b6cf499960cfb66a11c9868bc4a5f747e05d79367e97b9e7` |
+| `dbr-w10-all-extra-modules-6.12.0-v1.1.0.tar.gz` | 全部 **17 个**自编译/修复模块整合去重包（升级 `dbr_pen_probe` v5、`fp5510`、`i2c-qcom-cci`，新增 `fastrpc TASK_FREEZABLE`、`camcc-sm8250` 与 5 个 LPASS/ADSP 休眠模块 + 旁路 `dby-chg.ko`） | `tar -xzf ... -C /usr/lib/modules/6.12.0/` | `1dd23a95a81c020c927efa0f155176f9c7e50e25f28cd3f1fd0a05bc7c2684ab` |
 | `dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz` | Ubuntu 26.04 `libcamera 0.7.0` 已签名 SoftISP 补丁与双摄调色表 | `tar -xzf ... -C /` | `d34f293ed887dac327fbb2c3395272064d4470e8635cd79f2c74efbd02012071` |
 | `dbr-w10-hexagonrpcd-slpi-arm64.tar.gz` | 开源补丁版 `dbr-hexagonrpcd` + `libhexagonrpc.so.0.5`（支持可写 overlay；不含闭源 `persist` 校准） | `tar -xzf ... -C /` | `13262b0378f415a5d45789f6a88b45b087e4ac63bbab6093768b9bb2096a903b` |
-| `SHA256SUMS-v1.0.4.txt` | 以上 6 个文件的统一 SHA-256 校验清单 | `sha256sum -c SHA256SUMS-v1.0.4.txt` | — |
+| `SHA256SUMS-v1.1.0.txt` | 以上 6 个文件的统一 SHA-256 校验清单 | `sha256sum -c SHA256SUMS-v1.1.0.txt` | — |
 
 ---
 
 ## 快速上手指南
 
 > [!TIP]
-> **给 AI 编程助手用户**：Clone 本仓库并下载 Release `v1.0.4` 后，直接让 AI 先阅读根目录的 **`AGENTS.md`** 即可按安全红线与固定流程操作。
+> **给 AI 编程助手用户**：Clone 本仓库并下载 Release `v1.1.0` 后，直接让 AI 先阅读根目录的 **`AGENTS.md`** 即可按安全红线与固定流程操作。
 
 ### 一、准备宿主环境并完成 9008 全量备份（支持 Windows / macOS / Linux，刷机前强制步骤）
 1. 按 [`tools/README.md`](tools/README.md)（macOS / Linux）或 [`tools/README_Windows.md`](tools/README_Windows.md)（Windows）安装 `bkerler/edl` 与 `adb` / `fastboot`；自行准备 SM8250 签名 Firehose Loader 并放入 `firmware/` 目录（详见 [`firmware/README.txt`](firmware/README.txt)）。
@@ -288,20 +288,20 @@
 
 ### 二、安装 U-Boot、稳定版 FIT 与 Ubuntu 26.04 ARM64
 1. 按 [`docs/DBR-W10_刷机与备份操作手册.md`](docs/DBR-W10_刷机与备份操作手册.md) 刷入解锁 ABL → 用本机原厂 `recovery.img` 封装 `u-boot.bin` 后在**插线 + `开机键 + 音量-`** 底层 Fastboot 下刷入 `recovery` 与 `recovery_vbmeta`。
-2. 将校验通过的 `dbr-w10-fcam-memfix.itb` 刷入 **`reserved3`** 分区。
+2. 将校验通过的 `dbr-w10-phase3c-s2idle.itb` 刷入 **`reserved3`** 分区。
 3. 在 `userdata` 分区格式化并部署 Ubuntu 26.04 LTS ARM64 根文件系统。
 
 ### 三、目标系统依赖、内核模块与服务部署（在平板上执行）
 
 > [!TIP]
-> **推荐：一条命令全自动一键部署（对齐 Release `v1.0.4`）**  
-> 在平板 Ubuntu 26.04 桌面终端里，将 Release `v1.0.4` 下载到 `./release-v1.0.4/` 后，以**普通桌面用户（勿加 `sudo`）**运行：
+> **推荐：一条命令全自动一键部署（对齐 Release `v1.1.0`）**  
+> 在平板 Ubuntu 26.04 桌面终端里，将 Release `v1.1.0` 下载到 `./release-v1.1.0/` 后，以**普通桌面用户（勿加 `sudo`）**运行：
 > ```bash
 > # 可先 --dry-run 预览全部动作，确认无误后去掉 --dry-run 正式执行：
-> ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.0.4 --dry-run
-> ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.0.4
+> ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.0 --dry-run
+> ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.0
 > ```
-> 该脚本会自动校验 `SHA256SUMS-v1.0.4.txt`、安装依赖并加入 `video/input/plugdev` 组、**先自动备份原版 `dby-chg.ko` 至 `/usr/lib/modules/6.12.0/backup-orig/`** 再解压全部 10 个修复模块（如需暂不启用旁路驱动可加 `--skip-bypass`）、安装 SoftISP 与 `dbr-hexagonrpcd`、编译两个轻量 `.so` 拦截库、合并 `rootfs-overlay/`、启用扩展/服务并禁用不稳定 `s2idle`，最后自动打印验收清单。如需手动逐步执行，可参考下方分步命令：
+> 该脚本会自动校验 `SHA256SUMS-v1.1.0.txt`、安装依赖并加入 `video/input/plugdev` 组、**先自动备份原版 `dby-chg.ko` 至 `/usr/lib/modules/6.12.0/backup-orig/`** 再解压全部 17 个修复模块（如需暂不启用旁路驱动可加 `--skip-bypass`）、安装 SoftISP 与 `dbr-hexagonrpcd`、编译两个轻量 `.so` 拦截库、合并 `rootfs-overlay/`、启用阶段 3c `s2idle` 挂起与两段式平板休眠（拔电锁屏 10 分钟深睡、充电不断网），最后自动打印验收清单。如需手动逐步执行，可参考下方分步命令：
 
 1. 安装 Ubuntu 26.04 运行依赖并将桌面用户加入 `video`、`input`、`plugdev` 组（`plugdev` 用于免 sudo 切换旁路直供/限充，加组后需重新登录生效）：
    ```bash
@@ -312,13 +312,13 @@
      gstreamer1.0-pipewire gstreamer1.0-plugins-good
    sudo usermod -aG video,input,plugdev "$USER"
    ```
-2. 按顺序解压 `v1.0.4` 内核模块与 `libcamera` 偏色修复包（**先备份原版 `dby-chg.ko` 再覆盖整合修复包**，精确覆盖无重复）：
+2. 按顺序解压 `v1.1.0` 内核模块与 `libcamera` 偏色修复包（**先备份原版 `dby-chg.ko` 再覆盖整合修复包**，精确覆盖无重复）：
    ```bash
-   sha256sum -c SHA256SUMS-v1.0.4.txt
+   sha256sum -c SHA256SUMS-v1.1.0.txt
    sudo tar -xzf modules-6.12.0.tar.gz -C /usr/lib/modules/
    sudo install -d /usr/lib/modules/6.12.0/backup-orig
    sudo cp -a /usr/lib/modules/6.12.0/kernel/drivers/power/supply/dby-chg.ko /usr/lib/modules/6.12.0/backup-orig/dby-chg.ko
-   sudo tar -xzf dbr-w10-all-extra-modules-6.12.0-v1.0.4.tar.gz -C /usr/lib/modules/6.12.0/
+   sudo tar -xzf dbr-w10-all-extra-modules-6.12.0-v1.1.0.tar.gz -C /usr/lib/modules/6.12.0/
    sudo depmod -a 6.12.0
    # 检查确认无重复模块警告：
    depmod -nv 6.12.0 2>&1 | grep -i -E 'duplicate|warning' || echo "depmod clean"
@@ -328,16 +328,17 @@
    # 可选：安装开源补丁版 dbr-hexagonrpcd（需另从本机 persist 只读提取传感器校准表至 /var/lib/dbr-sensors）
    sudo tar -xzf dbr-w10-hexagonrpcd-slpi-arm64.tar.gz -C / && sudo ldconfig
    ```
-3. 合并 `rootfs-overlay/`、安装 GNOME 扩展、禁用不稳定 `s2idle` 并启用全部服务：
+3. 合并 `rootfs-overlay/`、安装 GNOME 扩展、启用阶段 3c `s2idle` 两段式休眠与全部服务：
    ```bash
    sudo cp -a rootfs-overlay/etc/. /etc/
    sudo cp -a rootfs-overlay/usr/. /usr/
+   sudo rm -f /etc/systemd/sleep.conf.d/99-dbr-disable-suspend.conf
    sudo chmod 755 /usr/local/bin/dbr-* /usr/local/bin/bt-pair-accessory.sh \
      /usr/local/bin/pen-link-keepalive.py /usr/local/sbin/dbr-usb-ncm.sh \
-     /usr/local/sbin/dbr-screenoff-powersave
+     /usr/local/sbin/dbr-screenoff-powersave /usr/lib/systemd/system-sleep/dbr-*
 
    # 本机编译安装 2 个轻量用户态拦截库（耗时各 < 1 秒）：
-   # 1) libdbr-no-dpms.so：拦截 gsd-power 双 DSI 拆链
+   # 1) libdbr-no-dpms.so：防止 gsd-power 与 dbr-powerkey-lock 竞态拆链
    # 2) libdbr-stylus-cursor.so：消除 Mutter 50 手写笔残留鼠标光标
    make -C drivers/no-dpms && sudo make -C drivers/no-dpms install
    make -C drivers/stylus-cursor && sudo make -C drivers/stylus-cursor install
@@ -353,12 +354,12 @@
    # 可选：若已安装上游 GJS OSK（gjsosk@vishram1123.com），一键注入简体中文汉化、68键布局与防连发泄漏修复
    [ -d ~/.local/share/gnome-shell/extensions/gjsosk@vishram1123.com ] && python3 scripts/patch_gjsosk.py
 
-   # 禁用不稳定的 s2idle 挂起，并由 dbr-powerkey-lock + RT4539 bl_power 接管安全息屏与自动锁屏
-   sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+   # 启用阶段 3c s2idle 挂起（保持禁用休眠到磁盘），电池自动挂起 + 充电不断网
+   sudo systemctl unmask sleep.target suspend.target
+   sudo systemctl mask hibernate.target hybrid-sleep.target
    gsettings set org.gnome.settings-daemon.plugins.power power-button-action 'nothing'
    gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing'
-   gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-type 'nothing'
-   gsettings set org.gnome.desktop.session idle-delay 0
+   gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-type 'suspend'
 
    # 刷新 udev / 桌面数据库，启用系统服务与桌面用户服务
    # 注：若已部署 SLPI 传感器环境（/usr/local/bin/dbr-hexagonrpcd 与 /var/lib/dbr-sensors），同时屏蔽 iio-sensor-proxy 并启用传感器/指关节服务
@@ -390,14 +391,14 @@
 ### 四、日常更新 Linux FIT 内核（仅写 `reserved3`）
 ```bash
 # 1. 核对镜像大小 <= 25,165,824 字节，并验证 SHA-256
-sha256sum dbr-w10-fcam-memfix.itb
-# 期望值：4e00b270e66e274f658b334795af6df6fe417934ece59bcd1a950dd640ba9370
+sha256sum dbr-w10-phase3c-s2idle.itb
+# 期望值：0187dab2a4c796db99d1b1a6ae11e876e7b61e921920fe9e8e34fe9febb06561
 
 # 2. 写入 reserved3 分区（切勿写 boot！）
-sudo dd if=dbr-w10-fcam-memfix.itb of=/dev/disk/by-partlabel/reserved3 bs=4096 conv=fsync
+sudo dd if=dbr-w10-phase3c-s2idle.itb of=/dev/disk/by-partlabel/reserved3 bs=4096 conv=fsync
 
 # 3. 回读校验完全一致后再重启
-SZ=$(stat -c%s dbr-w10-fcam-memfix.itb)
+SZ=$(stat -c%s dbr-w10-phase3c-s2idle.itb)
 sudo head -c "$SZ" /dev/disk/by-partlabel/reserved3 | sha256sum
 sudo sync && sudo reboot
 ```

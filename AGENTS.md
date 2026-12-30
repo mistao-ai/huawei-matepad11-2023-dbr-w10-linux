@@ -30,29 +30,29 @@
    - 严禁在线执行 `modprobe -r fastrpc` 热卸载 `fastrpc.ko`（`qcom_glink` 重载会触发 `-EEXIST` 崩溃），替换模块后必须重启生效；
    - 手动触发底层 `echo freeze > /sys/power/state` 测试前，必须先停 `dbr-pen-charger.service` 并拉低 `gpiochip3 50=0 92=0`；日常走 `systemctl suspend` 或电源键 `s2idle` 已由 `PrepareForSleep` 延迟休眠锁与 `system-sleep` 钩子自动保护。
 
-## 2. 一键复用部署流程（对齐 `v1.0.4` 整合版）
+## 2. 一键复用部署流程（对齐 `v1.1.0` 全量整合版）
 
 在用户已按 `tools/README.md` 装好 `bkerler/edl` 与 `platform-tools`、自行获取适配的 Firehose/解锁 ABL 并完成 `01_edl_probe_and_backup.sh backup` 的前提下：
 
-1. **下载本仓库 GitHub Release `v1.0.4`（全量整合版）产物并校验**：
-   - `dbr-w10-fcam-memfix.itb`（主线 6.12.0 稳定版 FIT 镜像，面向 `190` 面板 + `ILITEK_TDDI` 触控，含 OTG + 前摄 HI846 + 内存黑洞修复 + GPU 587 MHz 封顶）
+1. **下载本仓库 GitHub Release `v1.1.0`（阶段 3c 真 `s2idle` 全量整合版）产物并校验**：
+   - `dbr-w10-phase3c-s2idle.itb`（主线 6.12.0 阶段 3c FIT 镜像，面向 `190` 面板 + `ILITEK_TDDI` 触控，含 OTG + 前摄 HI846 + 内存黑洞修复 + GPU 587 MHz + 阶段 2d 真 DPMS + 阶段 3c 真 `s2idle` / `bi_tcxo=0` 全套补丁）
    - `u-boot.bin`（原版无美化 U-Boot v2026.10，已修正设备型号为 `Huawei MatePad 11 (DBR-W10)`，`noabort` 防误触）
    - `modules-6.12.0.tar.gz`（基础 6.12.0 内核模块，顶层为 `6.12.0/`）
-   - `dbr-w10-all-extra-modules-6.12.0-v1.0.4.tar.gz`（去重整合的全部 **10 个**自定义/修复 `.ko`：`dbr_pen_probe.ko` v4、`fp5510.ko`、`hi846.ko`、`s5k3l6.ko`、`v4l2loopback.ko`、`snd-soc-dbr-tfa9874.ko`、`es7243e.ko` [EGPIO159 麦克风修复]、`qcom-camss.ko`、`i2c-qcom-cci.ko`、`dby-chg.ko` [PM8150B 旁路直供与限充]）
+   - `dbr-w10-all-extra-modules-6.12.0-v1.1.0.tar.gz`（去重整合的全部 **17 个**自定义/修复 `.ko`：`dbr_pen_probe.ko` v5、`fp5510.ko`、`hi846.ko`、`s5k3l6.ko`、`v4l2loopback.ko`、`snd-soc-dbr-tfa9874.ko`、`es7243e.ko`、`qcom-camss.ko`、`i2c-qcom-cci.ko`、`dby-chg.ko`、`fastrpc.ko` [TASK_FREEZABLE SLPI 零崩溃]、`camcc-sm8250.ko` 与 5 个 LPASS/ADSP 休眠模块）
    - `dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz`（Ubuntu 26.04 `libcamera 0.7.0-1ubuntu2` 已签名 SoftISP 补丁库 + 双摄 5 色温 `hi846.yaml` / `s5k3l6.yaml`）
    - `dbr-w10-hexagonrpcd-slpi-arm64.tar.gz`（开源补丁版 `dbr-hexagonrpcd` + `libhexagonrpc.so.0.5`，不含闭源 `persist` 校准）
-   - 先运行 `sha256sum -c SHA256SUMS-v1.0.4.txt` 全部校验通过。
+   - 先运行 `sha256sum -c SHA256SUMS-v1.1.0.txt` 全部校验通过。
 
 2. **底层引导与系统安装**：
-   - 按 `docs/DBR-W10_刷机与备份操作手册.md` 通过 9008 刷入解锁 ABL → 用本机原厂 `recovery.img` 封装 `u-boot.bin` 后通过 Fastboot 刷入 `recovery` 与 `recovery_vbmeta` → 将 `dbr-w10-fcam-memfix.itb` 刷入 `reserved3` → 在 `userdata` 部署 Ubuntu 26.04 ARM64 rootfs。
+   - 按 `docs/DBR-W10_刷机与备份操作手册.md` 通过 9008 刷入解锁 ABL → 用本机原厂 `recovery.img` 封装 `u-boot.bin` 后通过 Fastboot 刷入 `recovery` 与 `recovery_vbmeta` → 将 `dbr-w10-phase3c-s2idle.itb` 刷入 `reserved3` → 在 `userdata` 部署 Ubuntu 26.04 ARM64 rootfs。
 
 3. **平板端一键全自动部署（推荐）**：
-   - 将上述 Release `v1.0.4` 产物放入仓库目录 `./release-v1.0.4/`，以**普通桌面用户**在平板执行：
+   - 将上述 Release `v1.1.0` 产物放入仓库目录 `./release-v1.1.0/`，以**普通桌面用户**在平板执行：
    ```bash
-   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.0.4 --dry-run
-   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.0.4
+   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.0 --dry-run
+   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.0
    ```
-   - 该脚本会自动完成依赖安装、`video/input/plugdev` 加组、**备份原版 `dby-chg.ko` 至 `backup-orig/`**、解压 10 个修复模块、安装 SoftISP / `dbr-hexagonrpcd`、编译 `libdbr-no-dpms.so` 与 `libdbr-stylus-cursor.so`、合并 `rootfs-overlay/`、启用扩展与服务并禁用 `s2idle`（且绝不在线重启 `systemd-logind`）。如需暂保留原版充电模块，可传 `--skip-bypass`；若需手动分步部署，见下方命令：
+   - 该脚本会自动完成依赖安装、`video/input/plugdev` 加组、**备份原版 `dby-chg.ko` 至 `backup-orig/`**、解压 17 个修复模块、安装 SoftISP / `dbr-hexagonrpcd`、编译 `libdbr-no-dpms.so` 与 `libdbr-stylus-cursor.so`、合并 `rootfs-overlay/`、启用阶段 3c `s2idle` 两段式休眠（拔电锁屏 10 分钟深睡、充电不断网）与扩展服务（且绝不在线重启 `systemd-logind`）。如需暂保留原版充电模块，可传 `--skip-bypass`；若需手动分步部署，见下方命令：
 
 4. **手动分步参考（与一键脚本等价）**：
    ```bash
@@ -63,11 +63,11 @@
      gstreamer1.0-pipewire gstreamer1.0-plugins-good
    sudo usermod -aG video,input,plugdev "$USER"
 
-   # 注意解压目标路径：基础包到 /usr/lib/modules/，先备份原版 dby-chg.ko，再解压 v1.0.4 整合修复包到 /usr/lib/modules/6.12.0/
+   # 注意解压目标路径：基础包到 /usr/lib/modules/，先备份原版 dby-chg.ko，再解压 v1.1.0 整合修复包到 /usr/lib/modules/6.12.0/
    sudo tar -xzf modules-6.12.0.tar.gz -C /usr/lib/modules/
    sudo install -d /usr/lib/modules/6.12.0/backup-orig
    sudo cp -a /usr/lib/modules/6.12.0/kernel/drivers/power/supply/dby-chg.ko /usr/lib/modules/6.12.0/backup-orig/dby-chg.ko
-   sudo tar -xzf dbr-w10-all-extra-modules-6.12.0-v1.0.4.tar.gz -C /usr/lib/modules/6.12.0/
+   sudo tar -xzf dbr-w10-all-extra-modules-6.12.0-v1.1.0.tar.gz -C /usr/lib/modules/6.12.0/
    sudo depmod -a 6.12.0
 
    # 仅针对 Ubuntu 26.04 libcamera 0.7.0-1ubuntu2；其他版本请用 drivers/camera-fixes/libcamera-patch/ 源码编译
@@ -82,7 +82,8 @@
    # 合并 rootfs-overlay/etc 与 rootfs-overlay/usr 到根目录，确保可执行权限
    sudo cp -a rootfs-overlay/etc/. /etc/
    sudo cp -a rootfs-overlay/usr/. /usr/
-   sudo chmod 755 /usr/local/bin/dbr-* /usr/local/bin/bt-pair-accessory.sh /usr/local/bin/pen-link-keepalive.py /usr/local/sbin/dbr-usb-ncm.sh /usr/local/sbin/dbr-screenoff-powersave
+   sudo rm -f /etc/systemd/sleep.conf.d/99-dbr-disable-suspend.conf
+   sudo chmod 755 /usr/local/bin/dbr-* /usr/local/bin/bt-pair-accessory.sh /usr/local/bin/pen-link-keepalive.py /usr/local/sbin/dbr-usb-ncm.sh /usr/local/sbin/dbr-screenoff-powersave /usr/lib/systemd/system-sleep/dbr-*
 
    # 安装自研 GNOME 扩展（平板交互/通知/笔光标 + 顶栏硬件监控）并统一顶栏间距
    mkdir -p ~/.local/share/gnome-shell/extensions
@@ -95,12 +96,12 @@
    # 若已安装 GJS OSK，运行汉化/68键布局/防连发泄漏补丁
    [ -d ~/.local/share/gnome-shell/extensions/gjsosk@vishram1123.com ] && python3 scripts/patch_gjsosk.py
 
-   # 禁用不稳定的 s2idle 深度挂起，由 dbr-powerkey-lock + RT4539 硬件 bl_power 接管安全锁屏息屏与组合键截屏
-   sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+   # 启用阶段 3c s2idle 挂起（保持禁用休眠到磁盘），电池自动挂起 + 充电不断网
+   sudo systemctl unmask sleep.target suspend.target
+   sudo systemctl mask hibernate.target hybrid-sleep.target
    gsettings set org.gnome.settings-daemon.plugins.power power-button-action 'nothing'
    gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing'
-   gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-type 'nothing'
-   gsettings set org.gnome.desktop.session idle-delay 0
+   gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-type 'suspend'
 
    # 刷新规则并启用系统服务与桌面用户服务
    sudo udevadm control --reload-rules && sudo udevadm trigger
@@ -132,7 +133,7 @@
    - `systemctl is-active dbr-cpu7-stability.service dbr-screenoff-powersave.service` 均为 `active`，且 `cat /sys/devices/system/cpu/cpu0/cpuidle/state1/disable` 为 `0`（已释放 `rail-power-collapse` 与 UFS 省电，详见 [`docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md`](docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md)）；
    - `dmesg | grep -E 'HI846|dbr_pen_probe|tfa9874'` 确认前摄、触控/手写笔与功放全部加载正常；
    - `v4l2-ctl --list-devices` 可见 `MatePad Front Camera (/dev/video20)` 与 `MatePad Rear Camera (/dev/video21)`；
-   - `systemctl --user is-active dbr-vcam-relay.service dbr-powerkey-lock.service` 均为 `active`，`systemctl is-enabled suspend.target` 显示 `masked`，且 `grep libdbr-no-dpms.so /proc/$(pgrep -x gsd-power)/maps` 与 `grep libdbr-stylus-cursor.so /proc/$(pgrep -x gnome-shell)/maps` 均有命中；
+   - `systemctl --user is-active dbr-vcam-relay.service dbr-powerkey-lock.service` 均为 `active`，`dbr-powerkey-lock --status` 显示 `mode=s2idle` / `can_suspend=yes` / `s2idle_delay_sec=600` / `s2idle_on_ac=False`，`cat /sys/devices/platform/soc@0/1d84000.ufshc/spm_lvl` 为 `5`，且 `grep libdbr-no-dpms.so /proc/$(pgrep -x gsd-power)/maps` 与 `grep libdbr-stylus-cursor.so /proc/$(pgrep -x gnome-shell)/maps` 均有命中；
    - 若部署了旁路充电模块：`cat /sys/module/dby_chg/parameters/bypass_status` 显示 `ready=1` 且 `stopped=0x0`，`/sys/module/dby_chg/parameters/{bypass_enable,charge_limit_pct}` 权限为 `root:plugdev 0664`，且 `/lib/modules/6.12.0/backup-orig/dby-chg.ko` 备份完整；
    - `gnome-extensions info dbr-sysmon@dbr-w10` 与 `gnome-extensions info osk-button@dbr-w10` 均为 `ACTIVE` 且 `journalctl -b -t gnome-shell` 无扩展错误；若启用了 SLPI 传感器，`systemctl is-active dbr-hexagonrpcd.service dbr-sensor-proxy.service dbr-knuckle-screenshot.service` 均为 `active`。
 

@@ -37,7 +37,7 @@ Usage: ./scripts/install-all-on-tablet.sh [OPTIONS]
 
 Options:
   --release-dir DIR   Directory containing downloaded Release files
-                      (auto-searches: ./release-v1.0.4, repo root, current dir, ~/Downloads)
+                      (auto-searches: ./release-v1.1.0, repo root, current dir, ~/Downloads)
   --skip-apt          Skip apt update & dependency installation
   --skip-modules      Skip extracting kernel module tarballs
   --skip-libcamera    Skip installing Ubuntu 26.04 libcamera 0.7.0 SoftISP fix
@@ -46,8 +46,8 @@ Options:
   --dry-run           Print planned commands without modifying the system
   -h, --help          Show this help message
 
-Typical usage after downloading Release v1.0.4 into ./release-v1.0.4:
-  ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.0.4
+Typical usage after downloading Release v1.1.0 into ./release-v1.1.0:
+  ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.0
 EOF
 }
 
@@ -118,9 +118,9 @@ fi
 
 # Auto-detect release directory if not explicitly supplied
 if [ -z "${RELEASE_DIR}" ]; then
-  for cand in "${REPO_ROOT}/release-v1.0.4" "${REPO_ROOT}" "${PWD}" "${HOME}/Downloads"; do
-    if [ -f "${cand}/SHA256SUMS-v1.0.4.txt" ] || \
-       [ -f "${cand}/dbr-w10-all-extra-modules-6.12.0-v1.0.4.tar.gz" ] || \
+  for cand in "${REPO_ROOT}/release-v1.1.0" "${REPO_ROOT}/release-v1.0.4" "${REPO_ROOT}" "${PWD}" "${HOME}/Downloads"; do
+    if [ -f "${cand}/SHA256SUMS-v1.1.0.txt" ] || \
+       [ -f "${cand}/dbr-w10-all-extra-modules-6.12.0-v1.1.0.tar.gz" ] || \
        [ -f "${cand}/modules-6.12.0.tar.gz" ]; then
       RELEASE_DIR="${cand}"
       break
@@ -140,12 +140,12 @@ if [ "${DRY_RUN}" -eq 0 ]; then
 fi
 
 # Verify SHA-256 checksums for any present Release files
-if [ -n "${RELEASE_DIR}" ] && [ -f "${RELEASE_DIR}/SHA256SUMS-v1.0.4.txt" ]; then
-  log "[0/9] Verifying SHA256SUMS-v1.0.4.txt for present Release archives..."
+if [ -n "${RELEASE_DIR}" ] && [ -f "${RELEASE_DIR}/SHA256SUMS-v1.1.0.txt" ]; then
+  log "[0/9] Verifying SHA256SUMS-v1.1.0.txt for present Release archives..."
   if [ "${DRY_RUN}" -eq 1 ]; then
-    echo "  [dry-run] (cd ${RELEASE_DIR} && sha256sum -c --ignore-missing SHA256SUMS-v1.0.4.txt)"
+    echo "  [dry-run] (cd ${RELEASE_DIR} && sha256sum -c --ignore-missing SHA256SUMS-v1.1.0.txt)"
   else
-    (cd "${RELEASE_DIR}" && sha256sum -c --ignore-missing SHA256SUMS-v1.0.4.txt)
+    (cd "${RELEASE_DIR}" && sha256sum -c --ignore-missing SHA256SUMS-v1.1.0.txt)
   fi
 fi
 
@@ -170,7 +170,7 @@ run_cmd sudo usermod -aG video,input,plugdev "${USER}"
 if [ "${SKIP_MODULES}" -eq 0 ] && [ -n "${RELEASE_DIR}" ]; then
   log "[3/9] Deploying Linux ${KVER_EXPECTED} kernel modules (zero-duplicate)..."
   BASE_MODS="${RELEASE_DIR}/modules-6.12.0.tar.gz"
-  EXTRA_MODS="${RELEASE_DIR}/dbr-w10-all-extra-modules-6.12.0-v1.0.4.tar.gz"
+  EXTRA_MODS="${RELEASE_DIR}/dbr-w10-all-extra-modules-6.12.0-v1.1.0.tar.gz"
   MOD_DST="/usr/lib/modules/${KVER_EXPECTED}/kernel/drivers/power/supply/dby-chg.ko"
   BAK_DIR="/usr/lib/modules/${KVER_EXPECTED}/backup-orig"
   BAK_MOD="${BAK_DIR}/dby-chg.ko"
@@ -195,15 +195,15 @@ if [ "${SKIP_MODULES}" -eq 0 ] && [ -n "${RELEASE_DIR}" ]; then
 
   if [ -f "${EXTRA_MODS}" ]; then
     if [ "${SKIP_BYPASS}" -eq 1 ]; then
-      echo "  Extracting 9 extra modules (--skip-bypass: keeping stock dby-chg.ko)..."
+      echo "  Extracting 16 extra modules (--skip-bypass: keeping stock dby-chg.ko)..."
       run_cmd sudo tar -xzf "${EXTRA_MODS}" -C "/usr/lib/modules/${KVER_EXPECTED}/" \
         --exclude='kernel/drivers/power/supply/dby-chg.ko'
     else
-      echo "  Extracting all 10 extra modules (including es7243e EGPIO159 fix & bypass dby-chg.ko)..."
+      echo "  Extracting all 17 extra/patched modules (Phase 3c s2idle + fastrpc + ADSP/SLPI + bypass dby-chg.ko)..."
       run_cmd sudo tar -xzf "${EXTRA_MODS}" -C "/usr/lib/modules/${KVER_EXPECTED}/"
     fi
   else
-    warn "dbr-w10-all-extra-modules-6.12.0-v1.0.4.tar.gz not found in ${RELEASE_DIR}."
+    warn "dbr-w10-all-extra-modules-6.12.0-v1.1.0.tar.gz not found in ${RELEASE_DIR}."
   fi
 
   run_cmd sudo depmod -a "${KVER_EXPECTED}"
@@ -248,8 +248,13 @@ log "[6/9] Merging rootfs-overlay/{etc,usr}, tuning BlueZ LE interval, and reloa
 run_cmd sudo cp -a "${REPO_ROOT}/rootfs-overlay/etc/." /etc/
 run_cmd sudo cp -a "${REPO_ROOT}/rootfs-overlay/usr/." /usr/
 
+# Remove obsolete suspend-disable drop-in replaced by 99-dbr-s2idle.conf
+if [ -f /etc/systemd/sleep.conf.d/99-dbr-disable-suspend.conf ]; then
+  run_cmd sudo rm -f /etc/systemd/sleep.conf.d/99-dbr-disable-suspend.conf
+fi
+
 # Remove obsolete libwacom override that triggers Mutter 50.1 portrait scaling bug (MR !4898);
-# dbr-mpencil.py v3.1 handles 4-way rotation directly via Mutter DisplayConfig.
+# dbr-mpencil.py v3.2 handles 4-way rotation directly via Mutter DisplayConfig.
 if [ -f /etc/libwacom/huawei-dbr-w10-mpencil.tablet ]; then
   run_cmd sudo rm -f /etc/libwacom/huawei-dbr-w10-mpencil.tablet
 fi
@@ -271,7 +276,8 @@ run_cmd sudo chmod 755 \
   /usr/local/bin/bt-pair-accessory.sh \
   /usr/local/bin/pen-link-keepalive.py \
   /usr/local/sbin/dbr-usb-ncm.sh \
-  /usr/local/sbin/dbr-screenoff-powersave
+  /usr/local/sbin/dbr-screenoff-powersave \
+  /usr/lib/systemd/system-sleep/dbr-*
 
 run_cmd sudo udevadm control --reload-rules
 run_cmd sudo udevadm trigger
@@ -301,8 +307,7 @@ if command -v gsettings >/dev/null 2>&1 && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" 
   run_cmd gsettings set org.gnome.shell.extensions.appindicator compact-mode-enabled false || true
   run_cmd gsettings set org.gnome.settings-daemon.plugins.power power-button-action 'nothing' || true
   run_cmd gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing' || true
-  run_cmd gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-type 'nothing' || true
-  run_cmd gsettings set org.gnome.desktop.session idle-delay 0 || true
+  run_cmd gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-type 'suspend' || true
 fi
 
 if [ "${SKIP_GJSOSK}" -eq 0 ] && [ -d "${EXT_DIR}/gjsosk@vishram1123.com" ]; then
@@ -310,10 +315,11 @@ if [ "${SKIP_GJSOSK}" -eq 0 ] && [ -d "${EXT_DIR}/gjsosk@vishram1123.com" ]; the
   run_cmd python3 "${REPO_ROOT}/scripts/patch_gjsosk.py"
 fi
 
-# --- [8/9] Disable s2idle & enable system / user services ---------------------
-log "[8/9] Masking s2idle targets and enabling systemd services..."
+# --- [8/9] Enable Phase 3c s2idle suspend & system / user services ------------
+log "[8/9] Enabling s2idle suspend targets and systemd services..."
 # NOTE: Never restart systemd-logind inside an active Wayland session!
-run_cmd sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+run_cmd sudo systemctl unmask sleep.target suspend.target
+run_cmd sudo systemctl mask hibernate.target hybrid-sleep.target
 run_cmd sudo systemctl daemon-reload
 run_cmd sudo systemctl enable --now \
   dbr-cpu7-stability.service \
@@ -362,8 +368,8 @@ else
   echo "${DUP_WARN}"
 fi
 
-for mod in hi846 s5k3l6 fp5510 dbr_pen_probe v4l2loopback snd-soc-dbr-tfa9874 es7243e qcom-camss i2c-qcom-cci dby-chg; do
-  printf '  [MOD] %-20s -> %s\n' "${mod}" "$(modinfo -n "${mod}" 2>/dev/null || echo MISSING)"
+for mod in hi846 s5k3l6 fp5510 dbr_pen_probe v4l2loopback snd-soc-dbr-tfa9874 es7243e qcom-camss i2c-qcom-cci dby-chg fastrpc camcc-sm8250 pinctrl-lpass-lpi pinctrl-sm8250-lpass-lpi snd-soc-lpass-tx-macro snd-soc-lpass-va-macro q6afe; do
+  printf '  [MOD] %-26s -> %s\n' "${mod}" "$(modinfo -n "${mod}" 2>/dev/null || echo MISSING)"
 done
 
 if [ -f "/usr/lib/modules/${KVER_EXPECTED}/backup-orig/dby-chg.ko" ]; then
