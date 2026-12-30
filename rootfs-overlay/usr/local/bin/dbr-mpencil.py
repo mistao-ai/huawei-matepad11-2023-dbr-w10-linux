@@ -11,10 +11,14 @@ Into a single Linux uinput direct-input graphics tablet ("DBR-W10 M-Pencil 2").
 """
 
 import fcntl
+import glob
 import math
 import os
+import pwd
+import select
 import signal
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -352,11 +356,15 @@ class MPencilDaemon:
         self.touching = False
         self.last_pressure_ts = 0.0
         self.last_tap_ts = 0.0
+        self._last_emitted = None
+        self.display_transform = 0
+        self._orient_proc = None
 
-        self.fx = OneEuroFilter(min_cutoff=10.0, beta=0.008, d_cutoff=1.0)
-        self.fy = OneEuroFilter(min_cutoff=10.0, beta=0.008, d_cutoff=1.0)
-        self.ftx = OneEuroFilter(min_cutoff=4.0, beta=0.01, d_cutoff=1.0)
-        self.fty = OneEuroFilter(min_cutoff=4.0, beta=0.01, d_cutoff=1.0)
+        # Low-latency OneEuroFilter tuned for 120-240Hz SPI + GIMP/Krita responsiveness
+        self.fx = OneEuroFilter(min_cutoff=22.0, beta=0.035, d_cutoff=2.0)
+        self.fy = OneEuroFilter(min_cutoff=22.0, beta=0.035, d_cutoff=2.0)
+        self.ftx = OneEuroFilter(min_cutoff=8.0, beta=0.02, d_cutoff=1.5)
+        self.fty = OneEuroFilter(min_cutoff=8.0, beta=0.02, d_cutoff=1.5)
 
     def _emit_leave_locked(self):
         if not self.pen_in_prox:
@@ -368,6 +376,7 @@ class MPencilDaemon:
         self.pen_in_prox = False
         self.touching = False
         self.pressure = 0
+        self._last_emitted = None
         self.fx.reset()
         self.fy.reset()
         self.ftx.reset()
@@ -377,6 +386,10 @@ class MPencilDaemon:
         if not self.pen_in_prox:
             return
         want_tool = BTN_TOOL_RUBBER if self.eraser_mode else BTN_TOOL_PEN
+        touch_val = 1 if self.touching else 0
+        sig = (want_tool, self.x, self.y, self.pressure, self.tilt_x, self.tilt_y, touch_val)
+        if sig == self._last_emitted:
+            return
         if want_tool != self.active_tool:
             # Clean tool switch for libinput / Wayland tablet protocol
             self.stylus.emit(EV_KEY, BTN_TOUCH, 0)
@@ -391,8 +404,9 @@ class MPencilDaemon:
         self.stylus.emit(EV_ABS, ABS_PRESSURE, self.pressure)
         self.stylus.emit(EV_ABS, ABS_TILT_X, self.tilt_x)
         self.stylus.emit(EV_ABS, ABS_TILT_Y, self.tilt_y)
-        self.stylus.emit(EV_KEY, BTN_TOUCH, 1 if self.touching else 0)
+        self.stylus.emit(EV_KEY, BTN_TOUCH, touch_val)
         self.stylus.flush()
+        self._last_emitted = sig
 
     def on_ble_hid(self, val):
         now = time.monotonic()
@@ -406,10 +420,13 @@ class MPencilDaemon:
             touching = p >= TOUCH_MIN_PRESSURE
             with self.state_lock:
                 self.last_pressure_ts = now
-                changed = (p != self.pressure) or (touching != self.touching)
+                edge = (touching != self.touching)
                 self.pressure = p
                 self.touching = touching
-                if changed and self.pen_in_prox:
+                # Emit immediately only on pen-down / pen-up edges; merge continuous
+                # pressure updates into the synchronized SPI stream to eliminate
+                # duplicate-XY event flooding in GTK/GIMP.
+                if edge and self.pen_in_prox:
                     self._emit_frame_locked()
         elif len(val) >= 4 and val[0] == 0x02 and val[3] == 0x6F:
             # Barrel double-tap sends KEY_F20 (0x6f) twice within ~15ms
@@ -539,16 +556,18 @@ class MPencilDaemon:
 
             if conn and resolved:
                 for p in sorted(hid_chars | ka_chars):
-                    if p in subscribed:
-                        continue
                     try:
                         obj = bus.get_object("org.bluez", p)
-                        cp = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
-                        if not bool(cp.Get("org.bluez.GattCharacteristic1", "Notifying")):
+                        props = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
+                        is_notifying = bool(props.Get("org.bluez.GattCharacteristic1", "Notifying"))
+                        if not is_notifying:
                             dbus.Interface(obj, "org.bluez.GattCharacteristic1").StartNotify()
+                            log("BLE notify %s: %s" % ("restored" if p in subscribed else "active", p.rsplit("/", 1)[-1]))
+                        elif p not in subscribed:
+                            log("BLE notify active: %s" % p.rsplit("/", 1)[-1])
                         subscribed.add(p)
-                        log("BLE notify active: %s" % p.rsplit("/", 1)[-1])
                     except dbus.DBusException as e:
+                        subscribed.discard(p)
                         log("BLE notify retry %s: %s" % (p.rsplit("/", 1)[-1], e))
             return not self.stop_evt.is_set()
 
@@ -579,112 +598,167 @@ class MPencilDaemon:
         last_rearm_ts = 0.0
         last_bl_chk = 0.0
         screen_off = False
+        was_screen_off = False
+        frame_fd = None
+        poller = None
 
-        while not self.stop_evt.is_set():
-            now_chk = time.monotonic()
-            if now_chk - last_bl_chk >= 0.25:
-                last_bl_chk = now_chk
-                screen_off = is_screen_off()
-            if screen_off:
-                if self.pen_in_prox:
-                    with self.state_lock:
-                        self._emit_leave_locked()
-                time.sleep(0.5)
-                continue
-            if not self.bt_connected:
-                time.sleep(0.25)
-                continue
+        def close_frame_fd():
+            nonlocal frame_fd, poller
+            if frame_fd is not None:
+                try:
+                    os.close(frame_fd)
+                except OSError:
+                    pass
+                frame_fd = None
+                poller = None
 
+        def ensure_frame_fd():
+            nonlocal frame_fd, poller
+            if frame_fd is not None:
+                return True
             try:
-                with open(PROC_FRAME, "rb") as f:
-                    raw = f.read()
+                frame_fd = os.open(PROC_FRAME, os.O_RDONLY)
+                poller = select.poll()
+                poller.register(frame_fd, select.POLLIN)
+                return True
             except OSError:
-                time.sleep(0.05)
-                continue
+                frame_fd = None
+                poller = None
+                return False
 
-            if len(raw) < 4794:
-                time.sleep(0.005)
-                continue
-
-            cnt = struct.unpack_from("<I", raw, 0)[0]
-            now = time.monotonic()
-
-            # Check BLE pressure timeout even if no new SPI frame
-            with self.state_lock:
-                if self.pen_in_prox and self.touching and self.last_pressure_ts > 0:
-                    if now - self.last_pressure_ts > PRESSURE_TIMEOUT_SEC:
-                        self.pressure = 0
-                        self.touching = False
-                        self._emit_frame_locked()
-
-            if cnt == last_cnt:
-                if self.pen_in_prox and (now - last_frame_ts) >= 0.15:
-                    with self.state_lock:
-                        self._emit_leave_locked()
-                time.sleep(0.002 if self.pen_in_prox else 0.006)
-                continue
-            last_cnt = cnt
-            last_frame_ts = now
-
-            sub = raw[8]        # frame[4]
-            tail3 = raw[4780]   # frame[4776]: 0x3c in active pen mode, 0x78 in idle 120Hz
-
-            # Auto re-arm 0xA6 0x01 if ILITEK reverted to normal 0x0A mode (e.g. post-sleep)
-            if sub in (0x0B, 0x0C) or tail3 == 0x3C:
-                no_pen_slot_streak = 0
-            else:
-                no_pen_slot_streak += 1
-                if no_pen_slot_streak >= 60 and (now - last_rearm_ts > 4.0):
-                    last_rearm_ts = now
+        try:
+            while not self.stop_evt.is_set():
+                now_chk = time.monotonic()
+                if now_chk - last_bl_chk >= 0.25:
+                    last_bl_chk = now_chk
+                    screen_off = is_screen_off()
+                if screen_off:
+                    was_screen_off = True
+                    if self.pen_in_prox:
+                        with self.state_lock:
+                            self._emit_leave_locked()
+                    close_frame_fd()
+                    time.sleep(0.35)
+                    continue
+                if was_screen_off:
+                    was_screen_off = False
                     no_pen_slot_streak = 0
-                    send_ilitek_cmd("a6 01")
+                if not self.bt_connected:
+                    close_frame_fd()
+                    time.sleep(0.25)
+                    continue
 
-            if sub == 0x0A or tail3 != 0x3C:
-                miss_frames += 1
-                if self.pen_in_prox and miss_frames >= LEAVE_MISS_FRAMES:
-                    with self.state_lock:
-                        self._emit_leave_locked()
-                continue
+                if not ensure_frame_fd():
+                    time.sleep(0.05)
+                    continue
 
-            px, py, ax, ay, tx, ty = decode_pen_frame(raw[9:1577])
-            thresh = LEAVE_AMP if self.pen_in_prox else ENTER_AMP
-            if ax < thresh or ay < thresh:
-                miss_frames += 1
-                if self.pen_in_prox and miss_frames >= LEAVE_MISS_FRAMES:
-                    with self.state_lock:
-                        self._emit_leave_locked()
-                continue
+                # Block in kernel dbr_pen_probe v5 wait_queue (<0.2ms IRQ wakeup, 0 polling sleep)
+                ev = poller.poll(40)
+                now = time.monotonic()
 
-            miss_frames = 0
-            # Emit native portrait electrode coordinates matching ILITEK_TDDI:
-            # px in 0..31 -> ABS_X (0..15999), py in 0..49 -> ABS_Y (0..25599).
-            # GNOME Mutter applies DSI-1's 90 deg CCW rotation:
-            #   screen_X = emitted_Y (Left=0 -> Right=max)
-            #   screen_Y = 1 - emitted_X (Top=0 when px=31 -> Bottom=max when px=0)
-            # With ABS_X_MAX=15999, ABS_Y_MAX=25599, WIDTH_MM=146, HEIGHT_MM=234,
-            # GNOME Mutter applies identity (screen_X = u, screen_Y = v) with keep-aspect=false.
-            # Sensor bottom-left=(px=0,py=0), bottom-right=(px=0,py=49), top-left=(px=31,py=0):
-            raw_x = ((py + 0.5) / 50.0) * ABS_X_MAX
-            raw_y = ((31.5 - px) / 32.0) * ABS_Y_MAX
-            fx = self.fx(raw_x, now)
-            fy = self.fy(raw_y, now)
-            ftx = self.ftx(float(ty), now)
-            fty = self.fty(float(-tx), now)
+                # Check BLE pressure timeout even if no new SPI frame arrived
+                with self.state_lock:
+                    if self.pen_in_prox and self.touching and self.last_pressure_ts > 0:
+                        if now - self.last_pressure_ts > PRESSURE_TIMEOUT_SEC:
+                            self.pressure = 0
+                            self.touching = False
+                            self._emit_frame_locked()
 
-            ix = max(0, min(ABS_X_MAX, int(round(fx))))
-            iy = max(0, min(ABS_Y_MAX, int(round(fy))))
-            itx = max(-TILT_MAX, min(TILT_MAX, int(round(ftx))))
-            ity = max(-TILT_MAX, min(TILT_MAX, int(round(fty))))
+                if not ev:
+                    if self.pen_in_prox and (now - last_frame_ts) >= 0.15:
+                        with self.state_lock:
+                            self._emit_leave_locked()
+                    continue
 
-            with self.state_lock:
-                self.x = ix
-                self.y = iy
-                self.tilt_x = itx
-                self.tilt_y = ity
-                if not self.pen_in_prox:
-                    self.pen_in_prox = True
-                    self.active_tool = BTN_TOOL_RUBBER if self.eraser_mode else BTN_TOOL_PEN
-                self._emit_frame_locked()
+                try:
+                    raw = os.pread(frame_fd, 4794, 0)
+                except OSError:
+                    close_frame_fd()
+                    time.sleep(0.02)
+                    continue
+
+                if len(raw) < 4794:
+                    continue
+
+                cnt = struct.unpack_from("<I", raw, 0)[0]
+                if cnt == last_cnt:
+                    continue
+                last_cnt = cnt
+                last_frame_ts = now
+
+                sub = raw[8]        # frame[4]: 0x0a touch, 0x0b/0x0c pen slot
+                tail3 = raw[4780]   # frame[4776]: 0x3c active pen 240Hz, 0x78 idle 120Hz
+
+                # Auto re-arm 0xA6 0x01 if ILITEK reverted to touch-only 0x0A mode
+                if sub in (0x0B, 0x0C) or tail3 == 0x3C:
+                    no_pen_slot_streak = 0
+                else:
+                    no_pen_slot_streak += 1
+                    if no_pen_slot_streak >= 30 and (now - last_rearm_ts > 3.0):
+                        last_rearm_ts = now
+                        no_pen_slot_streak = 0
+                        send_ilitek_cmd("a6 01")
+
+                if sub == 0x0A or tail3 != 0x3C:
+                    miss_frames += 1
+                    if self.pen_in_prox and miss_frames >= LEAVE_MISS_FRAMES:
+                        with self.state_lock:
+                            self._emit_leave_locked()
+                    continue
+
+                px, py, ax, ay, tx, ty = decode_pen_frame(raw[9:1577])
+                thresh = LEAVE_AMP if self.pen_in_prox else ENTER_AMP
+                if ax < thresh or ay < thresh:
+                    miss_frames += 1
+                    if self.pen_in_prox and miss_frames >= LEAVE_MISS_FRAMES:
+                        with self.state_lock:
+                            self._emit_leave_locked()
+                    continue
+
+                miss_frames = 0
+                # Transform native sensor (px: 0..31, py: 0..49) into current Mutter
+                # logical display space across all 4 orientations (0/90/180/270 deg).
+                # This avoids GNOME Mutter 50.1's portrait-panel integrated-tablet bug
+                # (MR !4898) while guaranteeing 100% full-screen 1:1 accuracy.
+                a = (px + 0.5) / 32.0   # 0 = OppCamera edge, 1 = Front-Camera edge
+                b = (py + 0.5) / 50.0   # 0 = Power-Key edge, 1 = USB-C edge
+                tr = self.display_transform
+                if tr == 1:      # Portrait: Power=TOP, Camera=RIGHT, USB-C=BOTTOM
+                    u, v = a, b
+                    rt_x, rt_y = float(tx), float(ty)
+                elif tr == 2:    # Landscape upside-down: Camera=BOTTOM, USB-C=LEFT
+                    u, v = 1.0 - b, a
+                    rt_x, rt_y = float(-ty), float(tx)
+                elif tr == 3:    # Portrait: USB-C=TOP, Camera=LEFT, Power=BOTTOM
+                    u, v = 1.0 - a, 1.0 - b
+                    rt_x, rt_y = float(-tx), float(-ty)
+                else:            # 0: Landscape normal: Camera=TOP, USB-C=RIGHT
+                    u, v = b, 1.0 - a
+                    rt_x, rt_y = float(ty), float(-tx)
+
+                raw_x = u * ABS_X_MAX
+                raw_y = v * ABS_Y_MAX
+                fx = self.fx(raw_x, now)
+                fy = self.fy(raw_y, now)
+                ftx = self.ftx(rt_x, now)
+                fty = self.fty(rt_y, now)
+
+                ix = max(0, min(ABS_X_MAX, int(round(fx))))
+                iy = max(0, min(ABS_Y_MAX, int(round(fy))))
+                itx = max(-TILT_MAX, min(TILT_MAX, int(round(ftx))))
+                ity = max(-TILT_MAX, min(TILT_MAX, int(round(fty))))
+
+                with self.state_lock:
+                    self.x = ix
+                    self.y = iy
+                    self.tilt_x = itx
+                    self.tilt_y = ity
+                    if not self.pen_in_prox:
+                        self.pen_in_prox = True
+                        self.active_tool = BTN_TOOL_RUBBER if self.eraser_mode else BTN_TOOL_PEN
+                    self._emit_frame_locked()
+        finally:
+            close_frame_fd()
 
     def touch_watchdog_worker(self):
         """Auto-reload ILITEK IRAM firmware if DPMS screen blank/wake resets TDDI."""
@@ -739,16 +813,137 @@ class MPencilDaemon:
                         time.sleep(0.15)
                         send_ilitek_cmd("a6 01")
 
+    def display_transform_worker(self):
+        """Event-driven watcher for GNOME Mutter DSI-1 logical transform (0/1/2/3)."""
+        watcher_code = (
+            "import ctypes, signal, sys\n"
+            "from gi.repository import Gio, GLib\n"
+            "try:\n"
+            "    ctypes.CDLL('libc.so.6').prctl(1, signal.SIGTERM)\n"
+            "except Exception:\n"
+            "    pass\n"
+            "bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)\n"
+            "last = [None]\n"
+            "def query(*_a):\n"
+            "    try:\n"
+            "        res = bus.call_sync(\n"
+            "            'org.gnome.Mutter.DisplayConfig',\n"
+            "            '/org/gnome/Mutter/DisplayConfig',\n"
+            "            'org.gnome.Mutter.DisplayConfig',\n"
+            "            'GetCurrentState', None, None,\n"
+            "            Gio.DBusCallFlags.NONE, 2000, None)\n"
+            "        _ser, _mons, logical, _props = res.unpack()\n"
+            "        for lm in logical:\n"
+            "            _x, _y, _sc, tr, primary, mons, _mp = lm\n"
+            "            if any(m[0] == 'DSI-1' for m in mons) or primary:\n"
+            "                tr = int(tr)\n"
+            "                if tr != last[0]:\n"
+            "                    last[0] = tr\n"
+            "                    print(tr, flush=True)\n"
+            "                return\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "bus.signal_subscribe(\n"
+            "    'org.gnome.Mutter.DisplayConfig',\n"
+            "    'org.gnome.Mutter.DisplayConfig',\n"
+            "    'MonitorsChanged',\n"
+            "    '/org/gnome/Mutter/DisplayConfig',\n"
+            "    None, Gio.DBusSignalFlags.NONE, query)\n"
+            "def init_poll():\n"
+            "    query()\n"
+            "    return last[0] is None\n"
+            "if init_poll():\n"
+            "    GLib.timeout_add(1500, init_poll)\n"
+            "GLib.MainLoop().run()\n"
+        )
+
+        while not self.stop_evt.is_set():
+            buses = []
+            for path in sorted(glob.glob("/run/user/*/bus")):
+                try:
+                    uid = int(path.split("/")[3])
+                    buses.append((uid, path))
+                except (IndexError, ValueError):
+                    continue
+            # Prefer logged-in user session (uid >= 1000) over greeter
+            buses.sort(key=lambda x: (0 if x[0] >= 1000 else 1, x[0]))
+            if not buses:
+                time.sleep(2.0)
+                continue
+
+            uid, bus_path = buses[0]
+            try:
+                pw = pwd.getpwuid(uid)
+            except KeyError:
+                time.sleep(2.0)
+                continue
+
+            env = {
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "HOME": pw.pw_dir,
+                "XDG_RUNTIME_DIR": "/run/user/%d" % uid,
+                "DBUS_SESSION_BUS_ADDRESS": "unix:path=%s" % bus_path,
+            }
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-u", "-c", watcher_code],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    user=uid,
+                    group=pw.pw_gid,
+                    env=env,
+                )
+                self._orient_proc = proc
+                for line in proc.stdout:
+                    if self.stop_evt.is_set():
+                        break
+                    s = line.strip()
+                    if s in ("0", "1", "2", "3"):
+                        tr = int(s)
+                        if tr != self.display_transform:
+                            with self.state_lock:
+                                self.display_transform = tr
+                                self.fx.reset()
+                                self.fy.reset()
+                                self.ftx.reset()
+                                self.fty.reset()
+                        log("display transform -> %d" % tr)
+            except Exception as e:
+                log("display transform watcher retry: %s" % e)
+            finally:
+                self._orient_proc = None
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+            if not self.stop_evt.is_set():
+                time.sleep(2.0)
+
     def run(self):
         bt_t = threading.Thread(target=self.ble_worker, daemon=True)
         bt_t.start()
         wd_t = threading.Thread(target=self.touch_watchdog_worker, daemon=True)
         wd_t.start()
+        or_t = threading.Thread(target=self.display_transform_worker, daemon=True)
+        or_t.start()
         log("daemon started (uinput: DBR-W10 M-Pencil 2)")
         try:
             self.spi_worker()
         finally:
             self.stop_evt.set()
+            proc = self._orient_proc
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
             with self.state_lock:
                 self._emit_leave_locked()
             self.stylus.close()

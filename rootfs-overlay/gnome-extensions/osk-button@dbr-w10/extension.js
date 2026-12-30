@@ -698,6 +698,7 @@ export default class DbrTabletControlsExtension extends Extension {
         this._monitorsChangedId = this._monitorManager.connect(
             'monitors-changed',
             () => {
+                this._onStylusMonitorsChanged();
                 this._syncFallbackAutoRotate();
                 if (!this._monitorManager.get_panel_orientation_managed() && this._inPreserveWindow()) {
                     this._applyTransform(this._preserveTarget, true);
@@ -2005,170 +2006,199 @@ export default class DbrTabletControlsExtension extends Extension {
     }
 
     // -------------------------------------------------------------------------
-    // 7. Custom M-Pencil Hover / Draw / Eraser Cairo Cursor (pixel-exact)
+    // 7. Custom M-Pencil Hover / Draw / Eraser Cursor (v4: Pre-Wayland Event Tap)
+    //    DBR-W10 v4: Uses proven integer-px St.Bin + center dot (immune to Cairo
+    //    surface loss across 360-deg rotation) AND listens on actor 'event'
+    //    dispatched by libdbr-stylus-cursor.so v4 BEFORE MetaWaylandCompositor
+    //    consumes zwp_tablet_v2 events (so it works 100% over DING desktop,
+    //    GIMP, Chrome, Terminal, Top Bar, Dock, and fullscreen apps).
     // -------------------------------------------------------------------------
+    _setStylusVisualMode(mode) {
+        if (!this._stylusCursor || !this._stylusDot)
+            return;
+        if (this._stylusMode === mode && this._stylusStyleApplied)
+            return;
+        this._stylusMode = mode;
+        this._stylusStyleApplied = true;
+
+        if (mode === 'draw') {
+            this._stylusHalf = 6;
+            this._stylusCursor.set_style([
+                'width: 12px;',
+                'height: 12px;',
+                'border-radius: 6px;',
+                'border: 2px solid rgba(56, 189, 248, 0.98);',
+                'background-color: rgba(56, 189, 248, 0.24);',
+                'box-shadow: 0 0 3px rgba(0, 0, 0, 0.65);',
+            ].join(' '));
+            this._stylusDot.set_style([
+                'width: 4px;',
+                'height: 4px;',
+                'border-radius: 2px;',
+                'background-color: #ffffff;',
+            ].join(' '));
+        } else if (mode === 'eraser') {
+            this._stylusHalf = 12;
+            this._stylusCursor.set_style([
+                'width: 24px;',
+                'height: 24px;',
+                'border-radius: 12px;',
+                'border: 2px solid rgba(251, 113, 133, 0.96);',
+                'background-color: rgba(251, 113, 133, 0.22);',
+                'box-shadow: 0 0 4px rgba(0, 0, 0, 0.55);',
+            ].join(' '));
+            this._stylusDot.set_style([
+                'width: 4px;',
+                'height: 4px;',
+                'border-radius: 2px;',
+                'background-color: rgba(255, 255, 255, 0.92);',
+            ].join(' '));
+        } else {
+            this._stylusHalf = 9;
+            this._stylusCursor.set_style([
+                'width: 18px;',
+                'height: 18px;',
+                'border-radius: 9px;',
+                'border: 2px solid rgba(255, 255, 255, 0.96);',
+                'background-color: rgba(56, 189, 248, 0.16);',
+                'box-shadow: 0 0 4px rgba(0, 0, 0, 0.72);',
+            ].join(' '));
+            this._stylusDot.set_style([
+                'width: 4px;',
+                'height: 4px;',
+                'border-radius: 2px;',
+                'background-color: #ffffff;',
+                'box-shadow: 0 0 2px rgba(0, 0, 0, 0.85);',
+            ].join(' '));
+        }
+    }
+
+    _handleStylusEvent(event) {
+        if (this._destroyed || !event)
+            return Clutter.EVENT_PROPAGATE;
+
+        const et = event.type();
+        const tool = typeof event.get_device_tool === 'function' ? event.get_device_tool() : null;
+        const srcDev = typeof event.get_source_device === 'function' ? event.get_source_device() : null;
+        const devType = srcDev ? srcDev.get_device_type() : -1;
+
+        const isTabletEv = Boolean(tool) ||
+            devType === Clutter.InputDeviceType.TABLET_DEVICE ||
+            devType === Clutter.InputDeviceType.PEN_DEVICE ||
+            devType === Clutter.InputDeviceType.ERASER_DEVICE;
+
+        if (!isTabletEv) {
+            if (this._stylusVisible &&
+                ((devType === Clutter.InputDeviceType.POINTER_DEVICE && et === Clutter.EventType.MOTION) ||
+                 et === Clutter.EventType.TOUCH_BEGIN) &&
+                (this._nowMs() - this._stylusLastEvMs) > 250) {
+                this._hideStylusCursor();
+            }
+            return Clutter.EVENT_PROPAGATE;
+        }
+
+        if (et === Clutter.EventType.PROXIMITY_OUT) {
+            this._hideStylusCursor();
+            return Clutter.EVENT_PROPAGATE;
+        }
+
+        if (et === Clutter.EventType.PROXIMITY_IN ||
+            et === Clutter.EventType.MOTION ||
+            et === Clutter.EventType.BUTTON_PRESS ||
+            et === Clutter.EventType.BUTTON_RELEASE) {
+            if (et === Clutter.EventType.BUTTON_PRESS)
+                this._stylusDown = true;
+            else if (et === Clutter.EventType.BUTTON_RELEASE || et === Clutter.EventType.PROXIMITY_IN)
+                this._stylusDown = false;
+
+            const [x, y] = event.get_coords();
+            if (et === Clutter.EventType.PROXIMITY_IN && x === 0 && y === 0)
+                return Clutter.EVENT_PROPAGATE;
+
+            // HarmonyOS / Apple Pencil Hover style: show reticle while hovering,
+            // hide immediately while nib is pressed down drawing (clean in GIMP/notes/etc.)
+            if (this._stylusDown) {
+                if (this._stylusVisible) {
+                    this._stylusVisible = false;
+                    if (this._stylusCursor)
+                        this._stylusCursor.visible = false;
+                }
+                this._stylusLastEvMs = this._nowMs();
+                return Clutter.EVENT_PROPAGATE;
+            }
+
+            const isEraser = (tool && tool.get_tool_type() === Clutter.InputDeviceToolType.ERASER) ||
+                devType === Clutter.InputDeviceType.ERASER_DEVICE;
+            const mode = isEraser ? 'eraser' : 'hover';
+            this._updateStylusCursor(x, y, mode);
+        }
+
+        return Clutter.EVENT_PROPAGATE;
+    }
+
     _setupCustomStylusCursor() {
-        this._stylusCursor = new St.DrawingArea({
+        this._stylusStyleApplied = false;
+        this._stylusLoggedOnce = false;
+        this._stylusHalf = 9;
+        this._stylusDot = new St.Widget({
+            reactive: false,
+            can_focus: false,
+        });
+        this._stylusCursor = new St.Bin({
+            name: 'dbr-stylus-cursor',
             reactive: false,
             can_focus: false,
             visible: false,
-            width: STYLUS_CANVAS_PX,
-            height: STYLUS_CANVAS_PX,
+            x_align: Clutter.ActorAlign.CENTER,
+            y_align: Clutter.ActorAlign.CENTER,
+            child: this._stylusDot,
         });
-        this._stylusRepaintId = this._stylusCursor.connect('repaint', area => {
-            this._drawStylusCursor(area);
-        });
+        this._setStylusVisualMode('hover');
         Main.layoutManager.uiGroup.add_child(this._stylusCursor);
 
-        this._stylusCaptureId = global.stage.connect('captured-event', (_stage, event) => {
-            if (this._destroyed || !event)
-                return Clutter.EVENT_PROPAGATE;
-
-            const et = event.type();
-            const tool = typeof event.get_device_tool === 'function' ? event.get_device_tool() : null;
-            const srcDev = typeof event.get_source_device === 'function' ? event.get_source_device() : null;
-            const devType = srcDev ? srcDev.get_device_type() : -1;
-
-            const isTabletEv = Boolean(tool) ||
-                devType === Clutter.InputDeviceType.TABLET_DEVICE ||
-                devType === Clutter.InputDeviceType.PEN_DEVICE ||
-                devType === Clutter.InputDeviceType.ERASER_DEVICE;
-
-            if (!isTabletEv) {
-                // Hide stylus cursor only when real mouse moves or finger touches screen
-                if (this._stylusVisible &&
-                    ((devType === Clutter.InputDeviceType.POINTER_DEVICE && et === Clutter.EventType.MOTION) ||
-                     et === Clutter.EventType.TOUCH_BEGIN) &&
-                    (this._nowMs() - this._stylusLastEvMs) > 250) {
-                    this._hideStylusCursor();
-                }
-                return Clutter.EVENT_PROPAGATE;
-            }
-
-            if (et === Clutter.EventType.PROXIMITY_OUT) {
-                this._hideStylusCursor();
-                return Clutter.EVENT_PROPAGATE;
-            }
-
-            if (et === Clutter.EventType.PROXIMITY_IN ||
-                et === Clutter.EventType.MOTION ||
-                et === Clutter.EventType.BUTTON_PRESS ||
-                et === Clutter.EventType.BUTTON_RELEASE) {
-                if (et === Clutter.EventType.BUTTON_PRESS)
-                    this._stylusDown = true;
-                else if (et === Clutter.EventType.BUTTON_RELEASE || et === Clutter.EventType.PROXIMITY_IN)
-                    this._stylusDown = false;
-
-                const [x, y] = event.get_coords();
-                if (et === Clutter.EventType.PROXIMITY_IN && x === 0 && y === 0)
-                    return Clutter.EVENT_PROPAGATE;
-
-                const isEraser = (tool && tool.get_tool_type() === Clutter.InputDeviceToolType.ERASER) ||
-                    devType === Clutter.InputDeviceType.ERASER_DEVICE;
-                const mode = isEraser ? 'eraser' : (this._stylusDown ? 'draw' : 'hover');
-                this._updateStylusCursor(x, y, mode);
-            }
-
-            return Clutter.EVENT_PROPAGATE;
+        // Primary path: pre-Wayland event tap forwarded by libdbr-stylus-cursor.so v4
+        // (fires over DING desktop, GIMP, Chrome, Terminal, and all Wayland windows!)
+        this._stylusCaptureId = this._stylusCursor.connect('event', (_actor, event) => {
+            return this._handleStylusEvent(event);
         });
     }
 
-    _drawStylusCursor(area) {
-        const cr = area.get_context();
-        const [w, h] = area.get_surface_size();
-        const cx = w / 2.0;
-        const cy = h / 2.0;
-        const scale = w / STYLUS_CANVAS_PX;
-        const TAU = Math.PI * 2.0;
-
-        cr.save();
-        cr.setOperator(0); // CAIRO_OPERATOR_CLEAR
-        cr.paint();
-        cr.setOperator(2); // CAIRO_OPERATOR_OVER
-
-        if (this._stylusMode === 'draw') {
-            const r = 4.6 * scale;
-            // Subtle dark outer halo for visibility on white paper
-            cr.arc(cx, cy, r + 1.0 * scale, 0, TAU);
-            cr.setSourceRGBA(0, 0, 0, 0.55);
-            cr.setLineWidth(1.4 * scale);
-            cr.stroke();
-
-            // Crisp sky-blue draw ring
-            cr.arc(cx, cy, r, 0, TAU);
-            cr.setSourceRGBA(0.22, 0.74, 0.97, 0.22);
-            cr.fillPreserve();
-            cr.setSourceRGBA(0.22, 0.74, 0.97, 0.98);
-            cr.setLineWidth(1.6 * scale);
-            cr.stroke();
-
-            // Exact center precision tip dot
-            cr.arc(cx, cy, 1.5 * scale, 0, TAU);
-            cr.setSourceRGBA(1, 1, 1, 0.98);
-            cr.fill();
-        } else if (this._stylusMode === 'eraser') {
-            const r = 10.0 * scale;
-            cr.arc(cx, cy, r + 1.0 * scale, 0, TAU);
-            cr.setSourceRGBA(0, 0, 0, 0.45);
-            cr.setLineWidth(1.4 * scale);
-            cr.stroke();
-
-            cr.arc(cx, cy, r, 0, TAU);
-            cr.setSourceRGBA(0.98, 0.44, 0.52, 0.20);
-            cr.fillPreserve();
-            cr.setSourceRGBA(0.98, 0.44, 0.52, 0.96);
-            cr.setLineWidth(1.8 * scale);
-            cr.stroke();
-
-            cr.arc(cx, cy, 1.6 * scale, 0, TAU);
-            cr.setSourceRGBA(1, 1, 1, 0.95);
-            cr.fill();
-        } else {
-            // Hover pen reticle: crisp outer ring + dark halo + pixel-exact center dot
-            const r = 7.4 * scale;
-            cr.arc(cx, cy, r + 1.1 * scale, 0, TAU);
-            cr.setSourceRGBA(0, 0, 0, 0.55);
-            cr.setLineWidth(1.5 * scale);
-            cr.stroke();
-
-            cr.arc(cx, cy, r, 0, TAU);
-            cr.setSourceRGBA(0.22, 0.74, 0.97, 0.14);
-            cr.fillPreserve();
-            cr.setSourceRGBA(1, 1, 1, 0.95);
-            cr.setLineWidth(1.6 * scale);
-            cr.stroke();
-
-            // Center precision tip dot (dark ring + white dot = visible on any background)
-            cr.arc(cx, cy, 2.3 * scale, 0, TAU);
-            cr.setSourceRGBA(0, 0, 0, 0.65);
-            cr.fill();
-            cr.arc(cx, cy, 1.4 * scale, 0, TAU);
-            cr.setSourceRGBA(1, 1, 1, 1.0);
-            cr.fill();
+    _onStylusMonitorsChanged() {
+        this._hideStylusCursor();
+        if (!this._stylusCursor)
+            return;
+        this._stylusCursor.set_position(0, 0);
+        if (this._stylusCursor.get_parent() !== Main.layoutManager.uiGroup) {
+            this._stylusCursor.get_parent()?.remove_child(this._stylusCursor);
+            Main.layoutManager.uiGroup.add_child(this._stylusCursor);
         }
-
-        cr.restore();
-        cr.$dispose();
+        Main.layoutManager.uiGroup.set_child_above_sibling(this._stylusCursor, null);
     }
 
     _updateStylusCursor(x, y, mode) {
-        if (!this._stylusCursor)
+        if (!this._stylusCursor || !Number.isFinite(x) || !Number.isFinite(y))
             return;
-        if (this._stylusMode !== mode) {
-            this._stylusMode = mode;
-            this._stylusCursor.queue_repaint();
-        }
-        // Center of STYLUS_CANVAS_PX x STYLUS_CANVAS_PX DrawingArea lands at exact (x, y)
-        this._stylusCursor.set_position(
-            Math.round(x - STYLUS_CANVAS_HALF),
-            Math.round(y - STYLUS_CANVAS_HALF)
-        );
+        this._setStylusVisualMode(mode);
         if (!this._stylusVisible) {
             this._stylusVisible = true;
+            if (this._stylusCursor.get_parent() !== Main.layoutManager.uiGroup) {
+                this._stylusCursor.get_parent()?.remove_child(this._stylusCursor);
+                Main.layoutManager.uiGroup.add_child(this._stylusCursor);
+            }
             this._stylusCursor.visible = true;
-            this._stylusCursor.queue_repaint();
             Main.layoutManager.uiGroup.set_child_above_sibling(this._stylusCursor, null);
+            if (!this._stylusLoggedOnce) {
+                this._stylusLoggedOnce = true;
+                console.log('DBR-W10: stylus cursor active via pre-Wayland event tap');
+            }
         }
+        const [, , natW, natH] = this._stylusCursor.get_preferred_size();
+        const halfW = (natW > 0 ? natW : this._stylusHalf * 2) / 2;
+        const halfH = (natH > 0 ? natH : this._stylusHalf * 2) / 2;
+        this._stylusCursor.set_position(
+            Math.round(x - halfW),
+            Math.round(y - halfH)
+        );
         this._stylusLastEvMs = this._nowMs();
     }
 
@@ -2237,8 +2267,8 @@ export default class DbrTabletControlsExtension extends Extension {
             this._penPillBarWrap = null;
         }
 
-        if (this._stylusCaptureId) {
-            global.stage.disconnect(this._stylusCaptureId);
+        if (this._stylusCaptureId && this._stylusCursor) {
+            this._stylusCursor.disconnect(this._stylusCaptureId);
             this._stylusCaptureId = 0;
         }
         if (this._stylusCursor) {
@@ -2248,6 +2278,8 @@ export default class DbrTabletControlsExtension extends Extension {
             }
             this._stylusCursor.destroy();
             this._stylusCursor = null;
+            this._stylusRing = null;
+            this._stylusDot = null;
         }
 
         if (this._statePollTimerId) {

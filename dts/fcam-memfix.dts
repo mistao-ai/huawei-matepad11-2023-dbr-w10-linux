@@ -4703,6 +4703,7 @@
 						debounce = <0x3d09>;
 						bias-pull-up;
 						linux,code = <0x74>;
+						wakeup-source;
 						status = "okay";
 					};
 

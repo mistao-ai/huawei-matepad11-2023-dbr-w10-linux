@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """
-HUAWEI MatePad 11 (2023) DBR-W10 - Hardware Power Key, Backlight & Screenshot Chord Daemon
+HUAWEI MatePad 11 (2023) DBR-W10 - Hardware Power Key, True DPMS & Screenshot Chord Daemon (v3)
 
 Features:
-  - Glitch-free RT4539 hardware backlight toggle (bl_power 4 <-> 0, no dual-DSI teardown):
-      * Short press Power (< 1.2s) while screen ON:  Lock screen + backlight OFF
-      * Short press Power (< 1.2s) while screen OFF: Instant (<10ms) backlight ON
-      * Long press Power (>= 1.2s):                  Backlight ON + GNOME Shutdown dialog
-      * Auto-blank: 30s on lock screen / 600s desktop idle -> bl_power=4
+  - True DPMS screen-off via Mutter PowerSaveMode (3 <-> 0) by default (Phase 2c kernel):
+      * Short press Power (< 1.2s) while screen ON:  Lock screen + True DPMS Off
+        (full MDSS/DPU/dual-DSI/PHY/RT4539 hardware suspend -> ~0.75-0.88W standby)
+      * Short press Power (< 1.2s) while screen OFF: True DPMS On (0-glitch wake)
+      * Long press Power (>= 1.2s):                  Screen ON + GNOME Shutdown dialog
+      * Auto-blank: 30s on lock screen / 600s desktop idle -> True DPMS Off
+  - Instant fallback switch (no service restart needed):
+      * /etc/dbr-w10/screenoff-mode (or env DBR_SCREENOFF_MODE):
+          "dpms" (default) -> True DPMS (PowerSaveMode 3 <-> 0)
+          "fake"           -> Legacy RT4539 bl_power (4 <-> 0, no DSI teardown)
   - Hardware Screenshot Chord (while screen ON):
       * Short press Power + VolDown together -> triggers GNOME 50 native full-screen
         screenshot (<Shift>Print via uinput) without locking screen or dipping volume.
@@ -27,6 +32,11 @@ import time
 
 from gi.repository import Gio, GLib
 
+try:
+    from gi.repository import GLibUnix
+except ImportError:
+    GLibUnix = None
+
 EVENT_FMT = "<qqHHi"
 EVENT_SIZE = struct.calcsize(EVENT_FMT)  # 24 bytes
 
@@ -38,6 +48,7 @@ KEY_LEFTSHIFT = 42
 KEY_SYSRQ = 99
 KEY_VOLUMEDOWN = 114
 KEY_POWER = 116
+KEY_WAKEUP = 143
 
 EVIOCGRAB = 0x40044590
 UI_SET_EVBIT = 0x40045564
@@ -51,13 +62,21 @@ PWRKEY_DEVICE_NAME = "pm8941_pwrkey"
 VOLDOWN_DEVICE_NAME = "pm8941_resin"
 BACKLIGHT_NAME = "rt4539-backlight"
 BL_POWER_PATH = f"/sys/class/backlight/{BACKLIGHT_NAME}/bl_power"
+DPMS_GLOB = "/sys/class/drm/card*-DSI-*/dpms"
+MODE_CONFIG_PATH = "/etc/dbr-w10/screenoff-mode"
+WAKE_DELAY_PATH = "/sys/module/rt4539_bl/parameters/wake_delay_ms"
+
 FB_BLANK_UNBLANK = 0
 FB_BLANK_POWERDOWN = 4
 
 LONG_PRESS_MS = 1200
 CHORD_WINDOW_MS = 85
 SCREENSHOT_COOLDOWN_SEC = 0.8
-TOGGLE_COOLDOWN_SEC = 0.35
+TOGGLE_COOLDOWN_DPMS_SEC = 1.10
+TOGGLE_COOLDOWN_FAKE_SEC = 0.35
+LOCK_SETTLE_DPMS_MS = 420
+LOCK_SETTLE_FAKE_MS = 220
+WAKE_INPUT_DELAY_MS = 80
 LOCK_SCREEN_AUTO_OFF_SEC = int(os.environ.get("DBR_LOCK_AUTO_OFF_SEC", "30"))
 DESKTOP_IDLE_LOCK_SEC = int(os.environ.get("DBR_IDLE_LOCK_SEC", "600"))
 
@@ -78,12 +97,19 @@ SESSION_PATH = "/org/gnome/SessionManager"
 SESSION_IFACE = "org.gnome.SessionManager"
 
 POWER_SAVE_ON = 0
+POWER_SAVE_OFF = 3
 GSM_INHIBIT_IDLE = 8
 
 
 def log(msg):
     ts = time.strftime("%H:%M:%S")
     print(f"[{ts}] dbr-powerkey-lock: {msg}", flush=True)
+
+
+def add_unix_signal(sig, callback):
+    if GLibUnix is not None and hasattr(GLibUnix, "signal_add"):
+        return GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, callback)
+    return GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, callback)
 
 
 def find_event_device(target_name):
@@ -98,11 +124,46 @@ def find_event_device(target_name):
     return None
 
 
+def find_dpms_path():
+    matches = sorted(glob.glob(DPMS_GLOB))
+    return matches[0] if matches else None
+
+
 def read_bl_power():
     try:
         return int(open(BL_POWER_PATH, "r", encoding="utf-8").read().strip())
     except Exception:
         return FB_BLANK_UNBLANK
+
+
+def read_dpms_state(dpms_path=None):
+    path = dpms_path or find_dpms_path()
+    if not path:
+        return "On"
+    try:
+        return open(path, "r", encoding="utf-8").read().strip()
+    except Exception:
+        return "On"
+
+
+def read_screenoff_mode():
+    env_mode = os.environ.get("DBR_SCREENOFF_MODE", "").strip().lower()
+    if env_mode in ("dpms", "fake"):
+        return env_mode
+    try:
+        val = open(MODE_CONFIG_PATH, "r", encoding="utf-8").read().strip().lower()
+        if val in ("dpms", "fake"):
+            return val
+    except OSError:
+        pass
+    return "dpms"
+
+
+def read_wake_delay_ms():
+    try:
+        return open(WAKE_DELAY_PATH, "r", encoding="utf-8").read().strip()
+    except OSError:
+        return "n/a"
 
 
 class VirtualHotkeyDevice:
@@ -116,13 +177,13 @@ class VirtualHotkeyDevice:
         try:
             fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
             fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
-            for key in (KEY_LEFTSHIFT, KEY_SYSRQ, KEY_VOLUMEDOWN):
+            for key in (KEY_LEFTSHIFT, KEY_SYSRQ, KEY_VOLUMEDOWN, KEY_WAKEUP):
                 fcntl.ioctl(fd, UI_SET_KEYBIT, key)
             setup = struct.pack("<HHHH80sI", BUS_VIRTUAL, 0x12D1, 0xDB10, 1, b"DBR-W10 Hardware Hotkeys", 0)
             fcntl.ioctl(fd, UI_DEV_SETUP, setup)
             fcntl.ioctl(fd, UI_DEV_CREATE)
             self.fd = fd
-            log("Created uinput virtual hotkey device (Shift+Print & VolDown passthrough)")
+            log("Created uinput virtual hotkey device (Shift+Print, VolDown, WakeUp)")
         except OSError as e:
             log(f"WARN: failed to create uinput device: {e}")
             self.fd = None
@@ -163,6 +224,20 @@ class VirtualHotkeyDevice:
 
         GLib.timeout_add(35, release)
 
+    def send_wakeup_tap(self):
+        if self.dry_run:
+            log("[DRY-RUN] would inject KEY_WAKEUP tap")
+            return
+        if self.fd is None:
+            return
+        self.emit_key(KEY_WAKEUP, 1)
+
+        def release():
+            self.emit_key(KEY_WAKEUP, 0)
+            return False
+
+        GLib.timeout_add(30, release)
+
     def close(self):
         if self.fd is not None:
             try:
@@ -181,14 +256,16 @@ class PowerKeyLockDaemon:
         self.dry_run = dry_run
         self.loop = GLib.MainLoop()
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.dpms_path = find_dpms_path()
         self.pwr_fd = None
+        self.pwr_grabbed = False
         self.vol_fd = None
         self.vol_grabbed = False
         self.pwr_watch_id = 0
         self.vol_watch_id = 0
         self.uinput = VirtualHotkeyDevice(dry_run=dry_run)
 
-        self.screen_off = (read_bl_power() != FB_BLANK_UNBLANK)
+        self.screen_off = self._is_screen_off()
         self.screensaver_active = False
         self.woke_on_lock_ts = 0.0
         self.last_action_ts = 0.0
@@ -209,6 +286,9 @@ class PowerKeyLockDaemon:
 
         self._subscribe_signals()
         self._query_screensaver_active()
+
+    def _is_screen_off(self):
+        return (read_dpms_state(self.dpms_path) != "On") or (read_bl_power() != FB_BLANK_UNBLANK)
 
     def _subscribe_signals(self):
         self.bus.signal_subscribe(
@@ -267,13 +347,13 @@ class PowerKeyLockDaemon:
         try:
             with open(BL_POWER_PATH, "w", encoding="utf-8") as f:
                 f.write(f"{int(val)}\n")
-            self.screen_off = (val != FB_BLANK_UNBLANK)
+            self.screen_off = (val != FB_BLANK_UNBLANK) or (read_dpms_state(self.dpms_path) != "On")
             return True
         except OSError as e:
             log(f"ERROR writing {val} to {BL_POWER_PATH}: {e}")
             return False
 
-    def _ensure_dpms_on(self):
+    def _get_mutter_power_save(self):
         try:
             res = self.bus.call_sync(
                 MUTTER_BUS,
@@ -286,20 +366,36 @@ class PowerKeyLockDaemon:
                 1000,
                 None,
             )
-            if int(res.unpack()[0]) != POWER_SAVE_ON:
-                self.bus.call_sync(
-                    MUTTER_BUS,
-                    MUTTER_PATH,
-                    "org.freedesktop.DBus.Properties",
-                    "Set",
-                    GLib.Variant("(ssv)", (MUTTER_IFACE, "PowerSaveMode", GLib.Variant("i", POWER_SAVE_ON))),
-                    None,
-                    Gio.DBusCallFlags.NONE,
-                    1500,
-                    None,
-                )
+            return int(res.unpack()[0])
         except Exception:
-            pass
+            return None
+
+    def _set_mutter_power_save(self, mode):
+        if self.dry_run:
+            log(f"[DRY-RUN] would set Mutter PowerSaveMode={mode}")
+            self.screen_off = (mode != POWER_SAVE_ON)
+            return True
+        try:
+            cur = self._get_mutter_power_save()
+            if cur == mode:
+                self.screen_off = (mode != POWER_SAVE_ON) or (read_bl_power() != FB_BLANK_UNBLANK)
+                return True
+            self.bus.call_sync(
+                MUTTER_BUS,
+                MUTTER_PATH,
+                "org.freedesktop.DBus.Properties",
+                "Set",
+                GLib.Variant("(ssv)", (MUTTER_IFACE, "PowerSaveMode", GLib.Variant("i", int(mode)))),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            self.screen_off = (mode != POWER_SAVE_ON)
+            return True
+        except Exception as e:
+            log(f"WARN setting Mutter PowerSaveMode={mode} failed: {e}")
+            return False
 
     def _reset_mutter_idletime(self):
         if not self.reset_idletime_supported or self.dry_run:
@@ -431,20 +527,54 @@ class PowerKeyLockDaemon:
             log(f"Mutter PowerSaveMode changed -> {mode}")
             if mode != POWER_SAVE_ON:
                 self.screen_off = True
+            elif read_bl_power() == FB_BLANK_UNBLANK:
+                self.screen_off = False
+                self.woke_on_lock_ts = time.monotonic()
+
+    def _apply_screen_off(self, mode):
+        if mode == "dpms":
+            if self._set_mutter_power_save(POWER_SAVE_OFF):
+                return
+            log("WARN: True DPMS off failed; falling back to RT4539 bl_power=4")
+        self._write_bl_power(FB_BLANK_POWERDOWN)
 
     def _turn_screen_off(self, reason="Short press"):
         self._cancel_pending_timers()
-        log(f"{reason} (backlight ON) -> Lock screen + RT4539 bl_power=4 (no dual-DSI teardown)")
+        mode = read_screenoff_mode()
+        already_locked = self.screensaver_active
+        if already_locked:
+            log(f"{reason} (screen ON, already locked) -> {mode} screen OFF immediately")
+            self._apply_screen_off(mode)
+            return
+
+        settle_ms = LOCK_SETTLE_DPMS_MS if mode == "dpms" else LOCK_SETTLE_FAKE_MS
+        if mode == "dpms":
+            log(f"{reason} (screen ON) -> Lock screen + wait {settle_ms}ms + True DPMS PowerSaveMode=3")
+        else:
+            log(f"{reason} (screen ON) -> Lock screen + wait {settle_ms}ms + fallback RT4539 bl_power=4")
         self._lock_screen()
-        self._schedule(220, lambda: self._write_bl_power(FB_BLANK_POWERDOWN) if not self.pwr_pressed else None)
+        self._schedule(settle_ms, lambda: self._apply_screen_off(mode) if not self.pwr_pressed else None)
 
     def _turn_screen_on(self, reason="Short press"):
         self._cancel_pending_timers()
-        log(f"{reason} (backlight OFF) -> instant RT4539 bl_power=0")
-        self._ensure_dpms_on()
-        self._write_bl_power(FB_BLANK_UNBLANK)
+        dpms_before = read_dpms_state(self.dpms_path)
+        bl_before = read_bl_power()
+        was_dpms_off = (dpms_before != "On")
+        log(f"{reason} (screen OFF: dpms={dpms_before}, bl={bl_before}) -> Wake ON")
+        self._set_mutter_power_save(POWER_SAVE_ON)
+        # Only write bl_power=0 if still blank (e.g., waking from fake mode);
+        # avoid redundantly touching bl_power after True DPMS wake so rt4539's
+        # wake_delay_ms delayed_work timer is not reset.
+        if read_bl_power() != FB_BLANK_UNBLANK:
+            self._write_bl_power(FB_BLANK_UNBLANK)
+        self.screen_off = False
         self.woke_on_lock_ts = time.monotonic()
         self._reset_mutter_idletime()
+        # Inject a harmless KEY_WAKEUP tap during RT4539's dark mask window so
+        # GNOME Shell ScreenShield lifts any black curtain and Mutter commits a
+        # fresh post-modeset frame before backlight turns on.
+        if was_dpms_off:
+            self._schedule(WAKE_INPUT_DELAY_MS, self.uinput.send_wakeup_tap)
 
     def _trigger_screenshot_chord(self):
         self._cancel_long_press()
@@ -465,8 +595,17 @@ class PowerKeyLockDaemon:
     def _on_periodic_tick(self):
         now = time.monotonic()
         if self.screen_off:
-            self._reset_mutter_idletime()
-            return True
+            if not self._is_screen_off():
+                # Woken externally (e.g. keyboard/mouse or Mutter)
+                self.screen_off = False
+                self.woke_on_lock_ts = now
+            elif read_dpms_state(self.dpms_path) == "On":
+                # In legacy fake mode, keep Mutter idle reset so it doesn't double-blank.
+                # In True DPMS Off, stay completely silent (zero D-Bus wakeups).
+                self._reset_mutter_idletime()
+                return True
+            else:
+                return True
 
         if self.screensaver_active:
             idle_sec = self._get_mutter_idletime_sec()
@@ -475,9 +614,11 @@ class PowerKeyLockDaemon:
             if idle_sec >= 8.0 and (now - self.woke_on_lock_ts) < LOCK_SCREEN_AUTO_OFF_SEC:
                 self._reset_mutter_idletime()
             elif LOCK_SCREEN_AUTO_OFF_SEC > 0 and (now - self.woke_on_lock_ts) >= LOCK_SCREEN_AUTO_OFF_SEC and idle_sec >= 8.0:
-                log(f"Lock screen idle {LOCK_SCREEN_AUTO_OFF_SEC}s -> RT4539 bl_power=4")
-                self._write_bl_power(FB_BLANK_POWERDOWN)
-                self._reset_mutter_idletime()
+                mode = read_screenoff_mode()
+                log(f"Lock screen idle {LOCK_SCREEN_AUTO_OFF_SEC}s -> screen OFF (mode={mode})")
+                self._apply_screen_off(mode)
+                if mode == "fake":
+                    self._reset_mutter_idletime()
         else:
             if DESKTOP_IDLE_LOCK_SEC > 0 and not self._is_idle_inhibited_by_others():
                 idle_sec = self._get_mutter_idletime_sec()
@@ -491,11 +632,9 @@ class PowerKeyLockDaemon:
             return False
         self.long_press_triggered = True
         self._cancel_pending_timers()
-        log("Long press (>=1.2s) -> backlight ON + open GNOME Shutdown dialog")
-        if self.screen_off or read_bl_power() != FB_BLANK_UNBLANK:
-            self._ensure_dpms_on()
-            self._write_bl_power(FB_BLANK_UNBLANK)
-            self._reset_mutter_idletime()
+        log("Long press (>=1.2s) -> screen ON + open GNOME Shutdown dialog")
+        if self.screen_off or self._is_screen_off():
+            self._turn_screen_on("Long press (>=1.2s)")
         self._open_shutdown_dialog()
         return False
 
@@ -513,7 +652,7 @@ class PowerKeyLockDaemon:
             self.pwr_chord_consumed = False
             self._cancel_long_press()
 
-            currently_off = (read_bl_power() != FB_BLANK_UNBLANK)
+            currently_off = self._is_screen_off()
             if self.vol_pressed and not currently_off:
                 self._trigger_screenshot_chord()
                 return
@@ -533,11 +672,12 @@ class PowerKeyLockDaemon:
                 return
 
             now = time.monotonic()
-            if (now - self.last_action_ts) < TOGGLE_COOLDOWN_SEC:
+            cooldown = TOGGLE_COOLDOWN_DPMS_SEC if read_screenoff_mode() == "dpms" else TOGGLE_COOLDOWN_FAKE_SEC
+            if (now - self.last_action_ts) < cooldown:
                 return
             self.last_action_ts = now
 
-            if read_bl_power() != FB_BLANK_UNBLANK:
+            if self._is_screen_off():
                 self._turn_screen_on("Short press")
             else:
                 self._turn_screen_off("Short press")
@@ -549,7 +689,7 @@ class PowerKeyLockDaemon:
             self.vol_chord_consumed = False
             self._cancel_vol_delay()
 
-            currently_off = (read_bl_power() != FB_BLANK_UNBLANK)
+            currently_off = self._is_screen_off()
             if self.pwr_pressed and not currently_off:
                 self._trigger_screenshot_chord()
                 return
@@ -626,6 +766,12 @@ class PowerKeyLockDaemon:
 
         try:
             self.pwr_fd = os.open(pwr_dev, os.O_RDONLY | os.O_NONBLOCK)
+            if not self.dry_run:
+                try:
+                    fcntl.ioctl(self.pwr_fd, EVIOCGRAB, 1)
+                    self.pwr_grabbed = True
+                except OSError as e:
+                    log(f"WARN: EVIOCGRAB on {pwr_dev} failed ({e}); Mutter may race on KEY_POWER")
         except OSError as e:
             log(f"ERROR: cannot open {pwr_dev}: {e}")
             sys.exit(1)
@@ -659,14 +805,15 @@ class PowerKeyLockDaemon:
             log(f"WARN: {VOLDOWN_DEVICE_NAME} not found; screenshot chord disabled")
 
         tick_id = GLib.timeout_add_seconds(8, self._on_periodic_tick)
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (self.loop.quit(), False)[1])
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: (self.loop.quit(), False)[1])
+        add_unix_signal(signal.SIGTERM, lambda: (self.loop.quit(), False)[1])
+        add_unix_signal(signal.SIGINT, lambda: (self.loop.quit(), False)[1])
 
         log(
-            f"Listening on {pwr_dev} ({PWRKEY_DEVICE_NAME})"
+            f"Listening on {pwr_dev} ({PWRKEY_DEVICE_NAME}, grab={self.pwr_grabbed})"
             + (f" + {vol_dev} ({VOLDOWN_DEVICE_NAME}, grab={self.vol_grabbed})" if vol_dev else "")
-            + f"; bl_power={read_bl_power()}, lock_auto_off={LOCK_SCREEN_AUTO_OFF_SEC}s, "
-            + f"desktop_idle_lock={DESKTOP_IDLE_LOCK_SEC}s, dry_run={self.dry_run}"
+            + f"; mode={read_screenoff_mode()}, dpms={read_dpms_state(self.dpms_path)}, "
+            + f"bl_power={read_bl_power()}, wake_delay_ms={read_wake_delay_ms()}, "
+            + f"lock_auto_off={LOCK_SCREEN_AUTO_OFF_SEC}s, desktop_idle_lock={DESKTOP_IDLE_LOCK_SEC}s, dry_run={self.dry_run}"
         )
         try:
             self.loop.run()
@@ -676,7 +823,9 @@ class PowerKeyLockDaemon:
             self._cancel_long_press()
             self._cancel_vol_delay()
             if self.screen_off and not self.dry_run:
-                self._write_bl_power(FB_BLANK_UNBLANK)
+                self._set_mutter_power_save(POWER_SAVE_ON)
+                if read_bl_power() != FB_BLANK_UNBLANK:
+                    self._write_bl_power(FB_BLANK_UNBLANK)
             if self.pwr_watch_id:
                 GLib.source_remove(self.pwr_watch_id)
             if self.vol_watch_id:
@@ -692,6 +841,11 @@ class PowerKeyLockDaemon:
                 except OSError:
                     pass
             if self.pwr_fd is not None:
+                if self.pwr_grabbed:
+                    try:
+                        fcntl.ioctl(self.pwr_fd, EVIOCGRAB, 0)
+                    except OSError:
+                        pass
                 try:
                     os.close(self.pwr_fd)
                 except OSError:
@@ -702,9 +856,13 @@ class PowerKeyLockDaemon:
 
 def main():
     if "--status" in sys.argv:
+        dpms_path = find_dpms_path()
+        print(f"screenoff_mode={read_screenoff_mode()} ({MODE_CONFIG_PATH})")
         print(f"powerkey_device={find_event_device(PWRKEY_DEVICE_NAME)}")
         print(f"voldown_device={find_event_device(VOLDOWN_DEVICE_NAME)}")
+        print(f"dpms={read_dpms_state(dpms_path)} ({dpms_path})")
         print(f"bl_power={read_bl_power()} ({BL_POWER_PATH})")
+        print(f"wake_delay_ms={read_wake_delay_ms()} ({WAKE_DELAY_PATH})")
         return
     dry_run = "--dry-run" in sys.argv
     PowerKeyLockDaemon(dry_run=dry_run).run()

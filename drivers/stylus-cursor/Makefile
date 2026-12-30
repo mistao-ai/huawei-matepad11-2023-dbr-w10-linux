@@ -12,7 +12,8 @@ $(TARGET): dbr-stylus-cursor.c
 
 install: $(TARGET)
 	install -d $(DESTDIR)$(PREFIX)/lib
-	install -m 755 $(TARGET) $(DESTDIR)$(PREFIX)/lib/$(TARGET)
+	install -m 755 $(TARGET) $(DESTDIR)$(PREFIX)/lib/.$(TARGET).tmp
+	mv -f $(DESTDIR)$(PREFIX)/lib/.$(TARGET).tmp $(DESTDIR)$(PREFIX)/lib/$(TARGET)
 
 clean:
 	rm -f $(TARGET)

@@ -1,0 +1,744 @@
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c	2026-12-30 13:26:33.526060826 +0800
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c	2026-12-30 13:26:33.598063366 +0800
+@@ -84,6 +84,11 @@
+ 	/* protects REG_DSI_7nm_PHY_CMN_CLK_CFG0 register */
+ 	spinlock_t postdiv_lock;
+ 
++	/* protects REG_DSI_7nm_PHY_CMN_CTRL_0 register and pll_enable_cnt */
++	spinlock_t pll_enable_lock;
++	int pll_enable_cnt;
++	bool boot_pll_held;
++
+ 	struct pll_7nm_cached_state cached_state;
+ 
+ 	/* 从 PHY 的本地 PLL 是否已由本驱动使能，用于配平关闭路径 */
+@@ -100,6 +105,9 @@
+  */
+ static struct dsi_pll_7nm *pll_7nm_list[DSI_MAX];
+ 
++static void dsi_pll_enable_pll_bias(struct dsi_pll_7nm *pll);
++static void dsi_pll_disable_pll_bias(struct dsi_pll_7nm *pll);
++
+ static void dsi_pll_setup_config(struct dsi_pll_config *config)
+ {
+ 	config->ssc_freq = 31500;
+@@ -315,6 +323,7 @@
+ 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
+ 	struct dsi_pll_config config;
+ 
++	dsi_pll_enable_pll_bias(pll_7nm);
+ 	DBG("DSI PLL%d rate=%lu, parent's=%lu", pll_7nm->phy->id, rate,
+ 	    parent_rate);
+ 
+@@ -332,6 +341,7 @@
+ 
+ 	dsi_pll_ssc_commit(pll_7nm, &config);
+ 
++	dsi_pll_disable_pll_bias(pll_7nm);
+ 	/* flush, ensure all register writes are done*/
+ 	wmb();
+ 
+@@ -360,23 +370,65 @@
+ 
+ static void dsi_pll_disable_pll_bias(struct dsi_pll_7nm *pll)
+ {
+-	u32 data = readl(pll->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0);
++	unsigned long flags;
++	u32 data;
++
++	spin_lock_irqsave(&pll->pll_enable_lock, flags);
++	--pll->pll_enable_cnt;
++	if (pll->pll_enable_cnt < 0) {
++		pll->pll_enable_cnt = 0;
++		spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
++		DRM_DEV_ERROR_RATELIMITED(&pll->phy->pdev->dev,
++					  "bug: imbalance in disabling PLL bias\n");
++		return;
++	} else if (pll->pll_enable_cnt > 0) {
++		spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
++		return;
++	}
+ 
++	data = readl(pll->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0);
++	/* Clear PLL_SHUTDOWNB (BIT 5) only; leave DIGTOP_PWRDN_B (BIT 6) to PHY disable */
++	data &= ~BIT(5);
+ 	writel(0, pll->phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
+-	/* PLL_SHUTDOWNB | DIGTOP_PWRDN_B (bits 5|6) */
+-	writel(data & ~(BIT(5) | BIT(6)), pll->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0);
++	writel(data, pll->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0);
++	spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
+ 	ndelay(250);
+ }
+ 
++static void dsi_pll_release_boot_bias(struct dsi_pll_7nm *pll)
++{
++	unsigned long flags;
++
++	if (!pll)
++		return;
++
++	spin_lock_irqsave(&pll->pll_enable_lock, flags);
++	if (pll->boot_pll_held) {
++		pll->boot_pll_held = false;
++		if (pll->pll_enable_cnt > 0)
++			pll->pll_enable_cnt--;
++	}
++	spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
++}
++
+ static void dsi_pll_enable_pll_bias(struct dsi_pll_7nm *pll)
+ {
+-	u32 data = readl(pll->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0);
++	unsigned long flags;
++	u32 data;
+ 
+-	/* Power up digital top together with PLL bias (clock framework may
+-	 * start the PLL before dsi_7nm_phy_enable() raises DIGTOP_PWRDN_B).
+-	 */
++	spin_lock_irqsave(&pll->pll_enable_lock, flags);
++	pll->pll_enable_cnt++;
++	WARN_ON(pll->pll_enable_cnt == INT_MAX);
++	if (pll->boot_pll_held || pll->pll_enable_cnt > 1) {
++		spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
++		return;
++	}
++
++	data = readl(pll->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0);
++	/* Ensure both PLL_SHUTDOWNB (BIT 5) and DIGTOP_PWRDN_B (BIT 6) are asserted */
+ 	writel(data | BIT(5) | BIT(6), pll->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0);
+ 	writel(0xc0, pll->phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
++	spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
+ 	ndelay(250);
+ }
+ 
+@@ -416,6 +468,8 @@
+ 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
+ 	int rc;
+ 
++	dsi_pll_release_boot_bias(pll_7nm);
++	dsi_pll_release_boot_bias(pll_7nm->slave);
+ 	dsi_pll_enable_pll_bias(pll_7nm);
+ 	if (pll_7nm->slave)
+ 		dsi_pll_enable_pll_bias(pll_7nm->slave);
+@@ -443,6 +497,9 @@
+ 	rc = dsi_pll_7nm_lock_status(pll_7nm);
+ 	if (rc) {
+ 		pr_err("PLL(%d) lock failed\n", pll_7nm->phy->id);
++		dsi_pll_disable_pll_bias(pll_7nm);
++		if (pll_7nm->slave)
++			dsi_pll_disable_pll_bias(pll_7nm->slave);
+ 		goto error;
+ 	}
+ 
+@@ -461,6 +518,11 @@
+ 	if (pll_7nm->slave)
+ 		dsi_pll_enable_global_clk(pll_7nm->slave);
+ 
++	/* Re-enable resync FIFO on master and bonded slave PHYs */
++	writel(0x1, pll_7nm->phy->base + REG_DSI_7nm_PHY_CMN_RBUF_CTRL);
++	if (pll_7nm->slave)
++		writel(0x1, pll_7nm->slave->phy->base + REG_DSI_7nm_PHY_CMN_RBUF_CTRL);
++
+ error:
+ 	return rc;
+ }
+@@ -504,6 +566,7 @@
+ 	u32 dec;
+ 	u64 pll_freq, tmp64;
+ 
++	dsi_pll_enable_pll_bias(pll_7nm);
+ 	dec = readl(base + REG_DSI_7nm_PHY_PLL_DECIMAL_DIV_START_1);
+ 	dec &= 0xff;
+ 
+@@ -531,6 +594,8 @@
+ 	DBG("DSI PLL%d returning vco rate = %lu, dec = %x, frac = %x",
+ 	    pll_7nm->phy->id, (unsigned long)vco_rate, dec, frac);
+ 
++	dsi_pll_disable_pll_bias(pll_7nm);
++
+ 	return (unsigned long)vco_rate;
+ }
+ 
+@@ -566,6 +631,7 @@
+ 	void __iomem *phy_base = pll_7nm->phy->base;
+ 	u32 cmn_clk_cfg0, cmn_clk_cfg1;
+ 
++	dsi_pll_enable_pll_bias(pll_7nm);
+ 	cached->pll_out_div = readl(pll_7nm->phy->pll_base +
+ 			REG_DSI_7nm_PHY_PLL_PLL_OUTDIV_RATE);
+ 	cached->pll_out_div &= 0x3;
+@@ -577,6 +643,7 @@
+ 	cmn_clk_cfg1 = readl(phy_base + REG_DSI_7nm_PHY_CMN_CLK_CFG1);
+ 	cached->pll_mux = cmn_clk_cfg1 & 0x3;
+ 
++	dsi_pll_disable_pll_bias(pll_7nm);
+ 	DBG("DSI PLL%d outdiv %x bit_clk_div %x pix_clk_div %x pll_mux %x",
+ 	    pll_7nm->phy->id, cached->pll_out_div, cached->bit_clk_div,
+ 	    cached->pix_clk_div, cached->pll_mux);
+@@ -590,6 +657,7 @@
+ 	u32 val;
+ 	int ret;
+ 
++	dsi_pll_enable_pll_bias(pll_7nm);
+ 	val = readl(pll_7nm->phy->pll_base + REG_DSI_7nm_PHY_PLL_PLL_OUTDIV_RATE);
+ 	val &= ~0x3;
+ 	val |= cached->pll_out_div;
+@@ -606,6 +674,7 @@
+ 	ret = dsi_pll_7nm_vco_set_rate(phy->vco_hw,
+ 			pll_7nm->vco_current_rate,
+ 			VCO_REF_CLK_RATE);
++	dsi_pll_disable_pll_bias(pll_7nm);
+ 	if (ret) {
+ 		DRM_DEV_ERROR(&pll_7nm->phy->pdev->dev,
+ 			"restore vco rate failed. ret=%d\n", ret);
+@@ -869,9 +938,25 @@
+ 	pll_7nm_list[phy->id] = pll_7nm;
+ 
+ 	spin_lock_init(&pll_7nm->postdiv_lock);
++	spin_lock_init(&pll_7nm->pll_enable_lock);
+ 
+ 	pll_7nm->phy = phy;
+ 
++	{
++		u32 pll_ctrl = readl(phy->base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL);
++		u32 cmn_ctrl = readl(phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0);
++		u32 mux_val = readl(phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
++
++		if ((cmn_ctrl & BIT(5)) &&
++		    ((pll_ctrl & BIT(0)) || (mux_val & 0xc0))) {
++			pll_7nm->pll_enable_cnt = 1;
++			pll_7nm->boot_pll_held = true;
++			dev_info(&pdev->dev,
++				 "DSI%d PLL bias active at boot (ctrl=0x%x cmn=0x%x mux=0x%x): preserving\n",
++				 phy->id, pll_ctrl, cmn_ctrl, mux_val);
++		}
++	}
++
+ 	ret = pll_7nm_register(pll_7nm, phy->provided_clocks->hws);
+ 	if (ret) {
+ 		DRM_DEV_ERROR(&pdev->dev, "failed to register PLL: %d\n", ret);
+@@ -961,6 +1046,8 @@
+ 	u32 glbl_rescode_top_ctrl, glbl_rescode_bot_ctrl;
+ 	u32 data;
+ 
++	if (phy->vco_hw)
++		dsi_pll_release_boot_bias(to_pll_7nm(phy->vco_hw));
+ 	DBG("");
+ 
+ 	if (phy->cphy_mode)
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c	2026-12-30 14:21:02.216307436 +0800
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c	2026-12-30 14:21:02.272307292 +0800
+@@ -122,6 +122,7 @@
+ 	unsigned long byte_clk_rate;
+ 	unsigned long byte_intf_clk_rate;
+ 	unsigned long pixel_clk_rate;
++	bool byte_intf_clk_div_2;
+ 	unsigned long esc_clk_rate;
+ 
+ 	/* DSI v2 specific clocks */
+@@ -350,8 +351,17 @@
+ 
+ int dsi_link_clk_set_rate_6g(struct msm_dsi_host *msm_host)
+ {
++	unsigned long byte_intf_clk_rate;
++	long rounded_byte_clk_rate;
+ 	int ret;
+ 
++	/* Cache rounded byte_clk_rate so subsequent DCS cmd xfers do not reprogram live PLL */
++	rounded_byte_clk_rate = clk_round_rate(msm_host->byte_clk,
++					       msm_host->byte_clk_rate);
++	if (rounded_byte_clk_rate < 0)
++		return rounded_byte_clk_rate;
++	msm_host->byte_clk_rate = rounded_byte_clk_rate;
++
+ 	DBG("Set clk rates: pclk=%lu, byteclk=%lu",
+ 	    msm_host->pixel_clk_rate, msm_host->byte_clk_rate);
+ 
+@@ -369,7 +379,11 @@
+ 	}
+ 
+ 	if (msm_host->byte_intf_clk) {
+-		ret = clk_set_rate(msm_host->byte_intf_clk, msm_host->byte_intf_clk_rate);
++		byte_intf_clk_rate = msm_host->byte_clk_rate;
++		if (msm_host->byte_intf_clk_div_2)
++			byte_intf_clk_rate /= 2;
++		msm_host->byte_intf_clk_rate = byte_intf_clk_rate;
++		ret = clk_set_rate(msm_host->byte_intf_clk, byte_intf_clk_rate);
+ 		if (ret) {
+ 			pr_err("%s: Failed to set rate byte intf clk, %d\n",
+ 			       __func__, ret);
+@@ -2351,6 +2365,8 @@
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 
++	if (!msm_host->enabled)
++		return 0;
+ 	msm_host->enabled = false;
+ 	dsi_op_mode_config(msm_host,
+ 		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), false);
+@@ -2392,8 +2408,9 @@
+ 		goto unlock_ret;
+ 	}
+ 
++	msm_host->byte_intf_clk_div_2 = phy_shared_timings->byte_intf_clk_div_2;
+ 	msm_host->byte_intf_clk_rate = msm_host->byte_clk_rate;
+-	if (phy_shared_timings->byte_intf_clk_div_2)
++	if (msm_host->byte_intf_clk_div_2)
+ 		msm_host->byte_intf_clk_rate /= 2;
+ 
+ 	msm_dsi_sfpb_config(msm_host, true);
+--- a/drivers/gpu/drm/msm/dsi/dsi_manager.c	2026-12-30 14:21:02.228307405 +0800
++++ b/drivers/gpu/drm/msm/dsi/dsi_manager.c	2026-12-30 14:37:01.727351290 +0800
+@@ -258,7 +258,7 @@
+ 	return ret;
+ }
+ 
+-static void dsi_mgr_bridge_power_off(struct drm_bridge *bridge)
++static void __maybe_unused dsi_mgr_bridge_power_off(struct drm_bridge *bridge)
+ {
+ 	int id = dsi_mgr_bridge_get_id(bridge);
+ 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+@@ -279,8 +279,6 @@
+ {
+ 	int id = dsi_mgr_bridge_get_id(bridge);
+ 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+-	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
+-	struct mipi_dsi_host *host = msm_dsi->host;
+ 	bool is_bonded_dsi = IS_BONDED_DSI();
+ 	int ret;
+ 
+@@ -290,32 +288,44 @@
+ 	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
+ 		return;
+ 
++	/* Power on PHY/PLL/clocks and enter LP11 before panel prepare() sends DCS init */
+ 	ret = dsi_mgr_bridge_power_on(bridge);
+ 	if (ret) {
+ 		dev_err(&msm_dsi->pdev->dev, "Power on failed: %d\n", ret);
+ 		return;
+ 	}
++}
++
++static void dsi_mgr_bridge_enable(struct drm_bridge *bridge)
++{
++	int id = dsi_mgr_bridge_get_id(bridge);
++	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
++	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
++	struct mipi_dsi_host *host = msm_dsi->host;
++	bool is_bonded_dsi = IS_BONDED_DSI();
++	int ret;
++
++	DBG("id=%d", id);
++
++	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
++		return;
++
++	if (!msm_dsi->phy_enabled)
++		return;
+ 
+ 	ret = msm_dsi_host_enable(host);
+ 	if (ret) {
+ 		pr_err("%s: enable host %d failed, %d\n", __func__, id, ret);
+-		goto host_en_fail;
++		return;
+ 	}
+ 
+ 	if (is_bonded_dsi && msm_dsi1) {
+ 		ret = msm_dsi_host_enable(msm_dsi1->host);
+ 		if (ret) {
+ 			pr_err("%s: enable host1 failed, %d\n", __func__, ret);
+-			goto host1_en_fail;
++			msm_dsi_host_disable(host);
+ 		}
+ 	}
+-
+-	return;
+-
+-host1_en_fail:
+-	msm_dsi_host_disable(host);
+-host_en_fail:
+-	dsi_mgr_bridge_power_off(bridge);
+ }
+ 
+ void msm_dsi_manager_tpg_enable(void)
+@@ -446,6 +456,7 @@
+ static const struct drm_bridge_funcs dsi_mgr_bridge_funcs = {
+ 	.attach = dsi_mgr_bridge_attach,
+ 	.pre_enable = dsi_mgr_bridge_pre_enable,
++	.enable = dsi_mgr_bridge_enable,
+ 	.post_disable = dsi_mgr_bridge_post_disable,
+ 	.mode_set = dsi_mgr_bridge_mode_set,
+ 	.mode_valid = dsi_mgr_bridge_mode_valid,
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c	2026-12-30 15:24:09.865472658 +0800
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c	2026-12-30 15:23:17.458672102 +0800
+@@ -825,8 +825,11 @@
+ 		DPU_DEBUG_PLANE(pdpu, "Check plane state failed (%d)\n", ret);
+ 		return ret;
+ 	}
+-	if (!new_plane_state->visible)
++	if (!new_plane_state->visible) {
++		pstate->plane_fetch_bw = 0;
++		pstate->plane_clk = 0;
+ 		return 0;
++	}
+ 
+ 	pipe->multirect_index = DPU_SSPP_RECT_SOLO;
+ 	pipe->multirect_mode = DPU_SSPP_MULTIRECT_NONE;
+@@ -956,6 +959,20 @@
+ 	pstate->rotation = rotation;
+ 	pstate->needs_qos_remap = drm_atomic_crtc_needs_modeset(crtc_state);
+ 
++	/*
++	 * Pre-compute plane BW and clock during atomic_check so dpu_core_perf_crtc_check()
++	 * has valid non-zero values on the very first commit after DPMS resume.
++	 */
++	pstate->plane_fetch_bw = _dpu_plane_calc_bw(pdpu->catalog, fmt,
++						    &crtc_state->mode, pipe_cfg);
++	pstate->plane_clk = _dpu_plane_calc_clk(&crtc_state->mode, pipe_cfg);
++	if (r_pipe->sspp) {
++		pstate->plane_fetch_bw += _dpu_plane_calc_bw(pdpu->catalog, fmt,
++							     &crtc_state->mode, r_pipe_cfg);
++		pstate->plane_clk = max(pstate->plane_clk,
++					_dpu_plane_calc_clk(&crtc_state->mode, r_pipe_cfg));
++	}
++
+ 	return 0;
+ }
+ 
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c	2026-12-30 15:24:09.865472658 +0800
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c	2026-12-30 15:23:17.458672102 +0800
+@@ -12,6 +12,8 @@
+ #include <linux/clk.h>
+ #include <linux/bitmap.h>
+ 
++#include <drm/drm_atomic_helper.h>
++
+ #include "dpu_kms.h"
+ #include "dpu_trace.h"
+ #include "dpu_crtc.h"
+@@ -37,16 +39,22 @@
+  * @crtc: pointer to a crtc
+  * Return: returns aggregated BW for all planes in crtc.
+  */
++static inline bool _dpu_core_perf_crtc_is_active(struct drm_crtc *crtc)
++{
++	return crtc->enabled && crtc->state && crtc->state->active;
++}
++
+ static u64 _dpu_core_perf_calc_bw(const struct dpu_perf_cfg *perf_cfg,
+-		struct drm_crtc *crtc)
++		struct drm_crtc_state *state)
+ {
+ 	struct drm_plane *plane;
++	const struct drm_plane_state *plane_state;
+ 	struct dpu_plane_state *pstate;
+ 	u64 crtc_plane_bw = 0;
+ 	u32 bw_factor;
+ 
+-	drm_atomic_crtc_for_each_plane(plane, crtc) {
+-		pstate = to_dpu_plane_state(plane->state);
++	drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, state) {
++		pstate = to_dpu_plane_state(plane_state);
+ 		if (!pstate)
+ 			continue;
+ 
+@@ -70,9 +78,10 @@
+  * Return: returns max clk for all planes in crtc.
+  */
+ static u64 _dpu_core_perf_calc_clk(const struct dpu_perf_cfg *perf_cfg,
+-		struct drm_crtc *crtc, struct drm_crtc_state *state)
++		struct drm_crtc_state *state)
+ {
+ 	struct drm_plane *plane;
++	const struct drm_plane_state *plane_state;
+ 	struct dpu_plane_state *pstate;
+ 	struct drm_display_mode *mode;
+ 	u64 crtc_clk;
+@@ -82,8 +91,8 @@
+ 
+ 	crtc_clk = mode->vtotal * mode->hdisplay * drm_mode_vrefresh(mode);
+ 
+-	drm_atomic_crtc_for_each_plane(plane, crtc) {
+-		pstate = to_dpu_plane_state(plane->state);
++	drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, state) {
++		pstate = to_dpu_plane_state(plane_state);
+ 		if (!pstate)
+ 			continue;
+ 
+@@ -129,9 +138,9 @@
+ 		perf->max_per_pipe_ib = core_perf->fix_core_ib_vote;
+ 		perf->core_clk_rate = core_perf->fix_core_clk_rate;
+ 	} else {
+-		perf->bw_ctl = _dpu_core_perf_calc_bw(perf_cfg, crtc);
++		perf->bw_ctl = _dpu_core_perf_calc_bw(perf_cfg, state);
+ 		perf->max_per_pipe_ib = perf_cfg->min_dram_ib;
+-		perf->core_clk_rate = _dpu_core_perf_calc_clk(perf_cfg, crtc, state);
++		perf->core_clk_rate = _dpu_core_perf_calc_clk(perf_cfg, state);
+ 	}
+ 
+ 	DRM_DEBUG_ATOMIC(
+@@ -170,7 +179,7 @@
+ 	curr_client_type = dpu_crtc_get_client_type(crtc);
+ 
+ 	drm_for_each_crtc(tmp_crtc, crtc->dev) {
+-		if (tmp_crtc->enabled &&
++		if (_dpu_core_perf_crtc_is_active(tmp_crtc) &&
+ 		    dpu_crtc_get_client_type(tmp_crtc) == curr_client_type &&
+ 		    tmp_crtc != crtc) {
+ 			struct dpu_crtc_state *tmp_cstate =
+@@ -219,7 +228,7 @@
+ 		return 0;
+ 
+ 	drm_for_each_crtc(tmp_crtc, crtc->dev) {
+-		if (tmp_crtc->enabled &&
++		if (_dpu_core_perf_crtc_is_active(tmp_crtc) &&
+ 			curr_client_type ==
+ 				dpu_crtc_get_client_type(tmp_crtc)) {
+ 			dpu_cstate = to_dpu_crtc_state(tmp_crtc->state);
+@@ -291,7 +300,7 @@
+ 
+ 	clk_rate = 0;
+ 	drm_for_each_crtc(crtc, kms->dev) {
+-		if (crtc->enabled) {
++		if (_dpu_core_perf_crtc_is_active(crtc)) {
+ 			dpu_cstate = to_dpu_crtc_state(crtc->state);
+ 			clk_rate = max(dpu_cstate->new_perf.core_clk_rate,
+ 							clk_rate);
+@@ -322,13 +331,13 @@
+ 	dpu_crtc = to_dpu_crtc(crtc);
+ 	dpu_cstate = to_dpu_crtc_state(crtc->state);
+ 
+-	DRM_DEBUG_ATOMIC("crtc:%d enabled:%d core_clk:%llu\n",
+-			crtc->base.id, crtc->enabled, kms->perf.core_clk_rate);
++	DRM_DEBUG_ATOMIC("crtc:%d active:%d core_clk:%llu\n",
++			crtc->base.id, _dpu_core_perf_crtc_is_active(crtc), kms->perf.core_clk_rate);
+ 
+ 	old = &dpu_crtc->cur_perf;
+ 	new = &dpu_cstate->new_perf;
+ 
+-	if (crtc->enabled) {
++	if (_dpu_core_perf_crtc_is_active(crtc)) {
+ 		/*
+ 		 * cases for bus bandwidth update.
+ 		 * 1. new bandwidth vote - "ab or ib vote" is higher
+@@ -361,7 +370,7 @@
+ 	}
+ 
+ 	trace_dpu_perf_crtc_update(crtc->base.id, new->bw_ctl,
+-		new->core_clk_rate, !crtc->enabled, update_bus, update_clk);
++		new->core_clk_rate, !_dpu_core_perf_crtc_is_active(crtc), update_bus, update_clk);
+ 
+ 	if (update_bus) {
+ 		ret = _dpu_core_perf_crtc_update_bus(kms, crtc);
+@@ -381,9 +390,15 @@
+ 
+ 		DRM_DEBUG_ATOMIC("clk:%llu\n", clk_rate);
+ 
+-		trace_dpu_core_perf_update_clk(kms->dev, !crtc->enabled, clk_rate);
++		trace_dpu_core_perf_update_clk(kms->dev, !_dpu_core_perf_crtc_is_active(crtc), clk_rate);
+ 
+ 		clk_rate = min(clk_rate, kms->perf.max_core_clk_rate);
++		/*
++		 * Before releasing OPP vote to 0, step MDP clock down to lowest OPP
++		 * so next dpu_runtime_resume() never enables high clock on MIN_SVS.
++		 */
++		if (clk_rate == 0)
++			dev_pm_opp_set_rate(&kms->pdev->dev, 1);
+ 		ret = dev_pm_opp_set_rate(&kms->pdev->dev, clk_rate);
+ 		if (ret) {
+ 			DPU_ERROR("failed to set core clock rate %llu\n", clk_rate);
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c	2026-12-30 15:24:09.865472658 +0800
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c	2026-12-30 15:23:17.458672102 +0800
+@@ -580,6 +580,7 @@
+ 			info.h_tile_instance[info.num_of_h_tiles++] = other;
+ 
+ 		info.is_cmd_mode = msm_dsi_is_cmd_mode(priv->dsi[i]);
++		info.is_cphy = msm_dsi_is_cphy(priv->dsi[i]);
+ 
+ 		rc = dpu_kms_dsi_set_te_source(&info, priv->dsi[i]);
+ 		if (rc) {
+@@ -1400,14 +1401,25 @@
+ 	struct platform_device *pdev = to_platform_device(dev);
+ 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
+ 	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
++	struct drm_crtc *crtc;
+ 
+-	/* Drop the performance state vote */
+-	dev_pm_opp_set_rate(dev, 0);
++	/*
++	 * Do not call dev_pm_opp_set_rate(dev, 0) here (CVE-2026-53056 power/freq
++	 * mismatch); dpu_core_perf_crtc_update() manages OPP cleanly on CRTC off.
++	 */
+ 	clk_bulk_disable_unprepare(dpu_kms->num_clocks, dpu_kms->clocks);
+ 
+ 	for (i = 0; i < dpu_kms->num_paths; i++)
+ 		icc_set_bw(dpu_kms->path[i], 0, 0);
+ 
++	/* Force full BW & clock re-vote on next active commit after runtime suspend */
++	if (dpu_kms->dev) {
++		drm_for_each_crtc(crtc, dpu_kms->dev) {
++			struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
++			memset(&dpu_crtc->cur_perf, 0, sizeof(dpu_crtc->cur_perf));
++		}
++	}
++
+ 	return 0;
+ }
+ 
+--- a/drivers/gpu/drm/panel/panel-novatek-nt36523.c	2026-12-30 13:26:33.542061390 +0800
++++ b/drivers/gpu/drm/panel/panel-novatek-nt36523.c	2026-12-30 14:37:01.727351290 +0800
+@@ -1448,7 +1448,7 @@
+ 	mipi_dsi_dual_dcs_write_seq(dsi0, dsi1, 0x3e, 0xe2);
+ 	mipi_dsi_dual_dcs_write_seq(dsi0, dsi1, 0xff, 0x98, 0x82, 0x00);
+ 	mipi_dsi_dual_dcs_write_seq(dsi0, dsi1, 0x11);
+-	msleep(100);
++	msleep(120);
+ 	mipi_dsi_dual_dcs_write_seq(dsi0, dsi1, 0xff, 0x98, 0x82, 0x01);
+ 	mipi_dsi_dual_dcs_write_seq(dsi0, dsi1, 0x0c, 0x06);
+ 	mipi_dsi_dual_dcs_write_seq(dsi0, dsi1, 0xff, 0x98, 0x82, 0x02);
+--- a/drivers/video/backlight/rt4539-bl.c	2026-12-30 13:26:33.554061814 +0800
++++ b/drivers/video/backlight/rt4539-bl.c	2026-12-30 15:23:17.462672632 +0800
+@@ -12,8 +12,10 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/regmap.h>
++#include <linux/workqueue.h>
+ 
+ #define RT4539_REG_BRIGHT_MSB	0x04
+ #define RT4539_REG_BRIGHT_LSB	0x05
+@@ -26,13 +28,20 @@
+ 	.max_register = 0xff,
+ };
+ 
++static unsigned int wake_delay_ms = 400;
++module_param(wake_delay_ms, uint, 0644);
++MODULE_PARM_DESC(wake_delay_ms, "Delay (ms) before enabling RT4539 boost on wake (default 400)");
++
+ struct rt4539 {
+ 	struct device *dev;
+ 	struct regmap *regmap;
+ 	struct gpio_desc *enable_gpio;
+ 	struct backlight_device *bl;
++	struct mutex lock;
++	struct delayed_work enable_work;
+ 	u32 max_brightness;
+ 	u32 default_brightness;
++	unsigned int target_brightness;
+ 	bool enabled;
+ };
+ 
+@@ -97,23 +106,85 @@
+ 
+ 	gpiod_set_value_cansleep(rt->enable_gpio, 0);
+ 	rt->enabled = false;
++	/* Let LED boost capacitor discharge fully before panel 0x28/0x10 */
++	msleep(25);
+ 	return 0;
+ }
+ 
+-static int rt4539_bl_update_status(struct backlight_device *bl)
++static void rt4539_enable_work_fn(struct work_struct *work)
+ {
+-	struct rt4539 *rt = bl_get_data(bl);
+-	int brightness = backlight_get_brightness(bl);
++	struct rt4539 *rt = container_of(work, struct rt4539, enable_work.work);
+ 	int ret;
+ 
++	mutex_lock(&rt->lock);
++	if (rt->target_brightness == 0) {
++		mutex_unlock(&rt->lock);
++		return;
++	}
++
+ 	if (!rt->enabled) {
+ 		ret = rt4539_hw_enable(rt);
+-		if (ret)
+-			return ret;
++		if (ret) {
++			dev_err(rt->dev, "async hw enable failed: %d\n", ret);
++			mutex_unlock(&rt->lock);
++			return;
++		}
+ 		usleep_range(30000, 31000);
+ 	}
+ 
+-	return rt4539_write_brightness(rt, brightness);
++	if (rt->target_brightness > 0)
++		rt4539_write_brightness(rt, rt->target_brightness);
++	else
++		rt4539_hw_disable(rt);
++	mutex_unlock(&rt->lock);
++}
++
++static void rt4539_cancel_work_action(void *data)
++{
++	struct rt4539 *rt = data;
++
++	cancel_delayed_work_sync(&rt->enable_work);
++}
++
++static int rt4539_bl_update_status(struct backlight_device *bl)
++{
++	struct rt4539 *rt = bl_get_data(bl);
++	int brightness = backlight_get_brightness(bl);
++	int ret = 0;
++
++	if (brightness == 0) {
++		mutex_lock(&rt->lock);
++		rt->target_brightness = 0;
++		mutex_unlock(&rt->lock);
++
++		cancel_delayed_work_sync(&rt->enable_work);
++
++		mutex_lock(&rt->lock);
++		if (rt->target_brightness == 0 && rt->enabled) {
++			rt4539_write_brightness(rt, 0);
++			ret = rt4539_hw_disable(rt);
++		}
++		mutex_unlock(&rt->lock);
++		return ret;
++	}
++
++	mutex_lock(&rt->lock);
++	rt->target_brightness = brightness;
++	if (!rt->enabled) {
++		/*
++		 * Defer boost enable until after msm_atomic_commit_tail() calls
++		 * flush_commit() -> enable_timing(1), avoiding a 130ms dead gap
++		 * between panel Display ON (0x29) and first video VSYNC.
++		 */
++		mod_delayed_work(system_wq, &rt->enable_work,
++				 msecs_to_jiffies(min(wake_delay_ms, 2000U)));
++		mutex_unlock(&rt->lock);
++		return 0;
++	}
++
++	ret = rt4539_write_brightness(rt, brightness);
++	mutex_unlock(&rt->lock);
++	return ret;
+ }
+ 
+ static const struct backlight_ops rt4539_bl_ops = {
+@@ -133,6 +204,11 @@
+ 		return -ENOMEM;
+ 
+ 	rt->dev = dev;
++	mutex_init(&rt->lock);
++	INIT_DELAYED_WORK(&rt->enable_work, rt4539_enable_work_fn);
++	ret = devm_add_action_or_reset(dev, rt4539_cancel_work_action, rt);
++	if (ret)
++		return ret;
+ 	rt->regmap = devm_regmap_init_i2c(client, &rt4539_regmap_config);
+ 	if (IS_ERR(rt->regmap))
+ 		return dev_err_probe(dev, PTR_ERR(rt->regmap), "failed to init regmap\n");
+@@ -166,6 +242,7 @@
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to enable backlight\n");
+ 	usleep_range(30000, 31000);
++	rt->target_brightness = rt->default_brightness;
+ 	ret = rt4539_write_brightness(rt, rt->default_brightness);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to set initial brightness\n");

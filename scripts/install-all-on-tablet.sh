@@ -2,13 +2,14 @@
 set -euo pipefail
 
 # ==============================================================================
-# HUAWEI MatePad 11 (2023) DBR-W10 — One-Click Ubuntu 26.04 Tablet Setup (v1.0.4)
+# HUAWEI MatePad 11 (2023) DBR-W10 — One-Click Ubuntu 26.04 Tablet Setup
 #
 # Run this script ON THE TABLET as your normal desktop user (NOT as root; it
 # invokes sudo only when needed). It installs dependencies, kernel modules
 # (with automatic backup of stock dby-chg.ko), libcamera SoftISP fix, open-source
 # dbr-hexagonrpcd, userspace interposers, rootfs-overlay configs/services,
-# GNOME extensions, and safe power/idle settings in one idempotent pass.
+# GNOME extensions, DING Wayland rotation fix, BlueZ low-latency LE parameters,
+# and safe power/idle settings in one idempotent pass.
 #
 # Safety guarantees:
 # - NEVER writes to reserved3, boot, recovery, abl, xbl, misc, or qfprom0.
@@ -35,7 +36,7 @@ usage() {
 Usage: ./scripts/install-all-on-tablet.sh [OPTIONS]
 
 Options:
-  --release-dir DIR   Directory containing downloaded Release v1.0.4 files
+  --release-dir DIR   Directory containing downloaded Release files
                       (auto-searches: ./release-v1.0.4, repo root, current dir, ~/Downloads)
   --skip-apt          Skip apt update & dependency installation
   --skip-modules      Skip extracting kernel module tarballs
@@ -131,14 +132,14 @@ if [ -n "${RELEASE_DIR}" ]; then
   RELEASE_DIR="$(cd "${RELEASE_DIR}" && pwd)"
   echo "Using Release directory: ${RELEASE_DIR}"
 else
-  warn "No Release v1.0.4 directory found automatically; binary tarballs will be skipped unless --release-dir is given."
+  warn "No Release directory found automatically; binary tarballs will be skipped unless --release-dir is given."
 fi
 
 if [ "${DRY_RUN}" -eq 0 ]; then
   sudo -v
 fi
 
-# Verify SHA-256 checksums for any present Release v1.0.4 files
+# Verify SHA-256 checksums for any present Release files
 if [ -n "${RELEASE_DIR}" ] && [ -f "${RELEASE_DIR}/SHA256SUMS-v1.0.4.txt" ]; then
   log "[0/9] Verifying SHA256SUMS-v1.0.4.txt for present Release archives..."
   if [ "${DRY_RUN}" -eq 1 ]; then
@@ -165,7 +166,7 @@ fi
 log "[2/9] Adding ${USER} to video, input, plugdev groups..."
 run_cmd sudo usermod -aG video,input,plugdev "${USER}"
 
-# --- [3/9] Kernel modules (v1.0.4) + stock dby-chg.ko backup ------------------
+# --- [3/9] Kernel modules + stock dby-chg.ko backup ---------------------------
 if [ "${SKIP_MODULES}" -eq 0 ] && [ -n "${RELEASE_DIR}" ]; then
   log "[3/9] Deploying Linux ${KVER_EXPECTED} kernel modules (zero-duplicate)..."
   BASE_MODS="${RELEASE_DIR}/modules-6.12.0.tar.gz"
@@ -236,16 +237,30 @@ if [ -n "${RELEASE_DIR}" ] && [ -f "${RELEASE_DIR}/dbr-w10-hexagonrpcd-slpi-arm6
 fi
 
 # --- [5/9] Compile & install lightweight userspace interposers ----------------
-log "[5/9] Building & installing libdbr-no-dpms.so and libdbr-stylus-cursor.so..."
+log "[5/9] Building & installing libdbr-no-dpms.so and libdbr-stylus-cursor.so (v4.3)..."
 run_cmd make -C "${REPO_ROOT}/drivers/no-dpms"
 run_cmd sudo make -C "${REPO_ROOT}/drivers/no-dpms" install
 run_cmd make -C "${REPO_ROOT}/drivers/stylus-cursor"
 run_cmd sudo make -C "${REPO_ROOT}/drivers/stylus-cursor" install
 
-# --- [6/9] Merge rootfs-overlay/ ----------------------------------------------
-log "[6/9] Merging rootfs-overlay/{etc,usr} and reloading udev rules..."
+# --- [6/9] Merge rootfs-overlay/ + BlueZ LE latency + clean old libwacom ------
+log "[6/9] Merging rootfs-overlay/{etc,usr}, tuning BlueZ LE interval, and reloading udev..."
 run_cmd sudo cp -a "${REPO_ROOT}/rootfs-overlay/etc/." /etc/
 run_cmd sudo cp -a "${REPO_ROOT}/rootfs-overlay/usr/." /usr/
+
+# Remove obsolete libwacom override that triggers Mutter 50.1 portrait scaling bug (MR !4898);
+# dbr-mpencil.py v3.1 handles 4-way rotation directly via Mutter DisplayConfig.
+if [ -f /etc/libwacom/huawei-dbr-w10-mpencil.tablet ]; then
+  run_cmd sudo rm -f /etc/libwacom/huawei-dbr-w10-mpencil.tablet
+fi
+
+# Lower BlueZ LE connection interval (7.5-15ms) for responsive M-Pencil pressure/tilt
+if [ -f /etc/bluetooth/main.conf ] && ! grep -q '^MinConnectionInterval=' /etc/bluetooth/main.conf; then
+  run_cmd sudo sed -i \
+    -e 's/^#MinConnectionInterval=.*/MinConnectionInterval=6/' \
+    -e 's/^#MaxConnectionInterval=.*/MaxConnectionInterval=12/' \
+    /etc/bluetooth/main.conf
+fi
 
 if [ "${SKIP_BYPASS}" -eq 1 ]; then
   run_cmd sudo rm -f /etc/udev/rules.d/71-dbr-bypass-chg.rules
@@ -262,12 +277,18 @@ run_cmd sudo udevadm control --reload-rules
 run_cmd sudo udevadm trigger
 run_cmd sudo update-desktop-database /usr/share/applications || true
 
-# --- [7/9] GNOME extensions + optional GJS OSK patch --------------------------
-log "[7/9] Installing GNOME Shell extensions & optional GJS OSK patch..."
+# --- [7/9] GNOME extensions + DING Wayland fix + optional GJS OSK patch -------
+log "[7/9] Installing GNOME Shell extensions, DING rotation fix & optional GJS OSK patch..."
 EXT_DIR="${HOME}/.local/share/gnome-shell/extensions"
 run_cmd mkdir -p "${EXT_DIR}"
 run_cmd cp -a "${REPO_ROOT}/rootfs-overlay/gnome-extensions/osk-button@dbr-w10" "${EXT_DIR}/"
 run_cmd cp -a "${REPO_ROOT}/rootfs-overlay/gnome-extensions/dbr-sysmon@dbr-w10" "${EXT_DIR}/"
+
+if [ -d /usr/share/gnome-shell/extensions/ding@rastersoft.com/app ] && \
+   [ -f "${REPO_ROOT}/scripts/fix_ding_rotation.sh" ]; then
+  echo "  Detected DING desktop extension — applying Wayland rotation & short-tooltip fix..."
+  run_cmd sudo bash "${REPO_ROOT}/scripts/fix_ding_rotation.sh"
+fi
 
 if command -v gnome-extensions >/dev/null 2>&1 && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
   run_cmd gnome-extensions enable osk-button@dbr-w10 || true
@@ -351,4 +372,4 @@ fi
 
 echo ""
 echo "ALL DONE! Please reboot once so new user groups (video/input/plugdev),"
-echo "logind.conf.d, udev rules, and updated kernel modules take full effect."
+echo "logind.conf.d, udev rules, BlueZ LE settings, and updated kernel modules take full effect."

@@ -1,6 +1,9 @@
 # 华为 MatePad 11 2023（DBR-W10）待机功耗优化与深度睡眠研究记录
 
-> 本文记录在 **不改动 `reserved3` 内核、零变砖风险** 的前提下完成的 **阶段 1 + 阶段 1.5 软件与硬件电源管理优化**（含 `qcom-camss` 相机 ISP 上游 Runtime PM 修复，息屏待机功耗实测净降 **34.4%–37.6%**），以及面向 **阶段 2/3 真 DPMS 断电与 `s2idle` 深度睡眠** 的代码级卡点排查结论，供后续开发者与 AI 助手继续攻坚参考。
+> 本文记录 DBR-W10（高通 SM8250 + 主线 Linux `6.12.0` + Ubuntu `26.04.1 LTS`）从原版假息屏 **`-2.92 W`** 逐步推进至：
+> - **阶段 1 + 阶段 1.5（软件与 Runtime PM 优化）**：息屏待机降至 **`-1.916 W`（稳态 `-1.823 W`）**，降幅 `34.4%–37.6%`；
+> - **阶段 2d（双 DSI + DPU 真 DPMS 断电与零花屏亮屏攻克，已完成实机验收）**：息屏待机进一步压低至 **均值 `-0.877 W` / 底噪 `-0.748 W`**，相比原版累计**净降 `70.0%–74.4%`**，连续 7/7 手动锁屏 DPMS 开关循环 **0 花屏、0 半屏黑、0 红闪、触摸与手写笔秒恢复**；
+> - 以及面向 **阶段 3（`pm_test` 分级演练 → 真 `s2idle` + SM8250 `AOSD`/`CXSD` 深度睡眠）** 的路线图。
 
 ---
 
@@ -12,10 +15,12 @@ DBR-W10（高通 SM8250）主线 Linux `6.12.0` 原本出于稳定性考量全�
 2. **UFS 闪存（`1d84000.ufshc`）锁死高频且禁休眠** → `power/control=on`、`clkgate_enable=0`、`auto_hibern8=0`、`min_freq=300 MHz`。
 3. **PCIe ASPM 强制 `performance`，Wi-Fi 6（`QCA6390`）永久关闭 Power Save**。
 4. **USB 控制器（`dwc3` / `a600000.usb`）常驻 `230.0 次/秒` 中断风暴**：即使未插电脑（`udc/state = not attached`），因 `usb_gadget/g1` 持续绑定 UDC 且 `88e3000.phy` / `a6f8800.usb` / `a600000.usb` 的 `power/control=on`，导致 USB 子系统 0% 休眠并持续拉住 `CPU0/CPU6`。
-5. **用户态高频轮询与 GPU 持续唤醒**：
+5. **用户态高频轮询、相机 ISP 常亮与 GPU 持续唤醒**：
    - `dbr-mpencil.py` 息屏后仍在以 `166 Hz` 轮询 `/proc/dbr_pen_frame`；
    - `pen-link-keepalive.py` 每 `1.0s` 无条件发起 BlueZ `GetManagedObjects` + `StartNotify`；
-   - `dbr-sysmon@dbr-w10` 顶栏扩展每 `2.0s` 强制重绘，持续重置 Adreno 650 的 `5000ms` 自动挂起计时器，导致 GPU 息屏时仍 **97% 处于活跃态**。
+   - `dbr-sysmon@dbr-w10` 顶栏扩展每 `2.0s` 强制重绘，持续重置 Adreno 650 的 `5000ms` 自动挂起计时器；
+   - PipeWire 常驻打开 `/dev/video0` 导致 `ac6a000.camss` 与 `titan_top_gdsc` 24 小时不休眠。
+6. **双 DSI 120 Hz 显示链路与 `ILITEK_TDDI` 触控持续通电（最大物理硬墙，约 `~1.1–1.5 W`）**：`880000.spi` + `ilitek_dbr_fix` 共 `240 次/秒` 持续中断，屏幕 IC、`msm_dpu` 及 ±5.5 V 偏置供电在假息屏下全时通电。
 
 ---
 
@@ -25,62 +30,100 @@ DBR-W10（高通 SM8250）主线 Linux `6.12.0` 原本出于稳定性考量全�
 | :--- | :--- | :--- |
 | **`dbr-cpu7-stability.service`** | 释放 `cpuidle/state1` (`disable=0`)；恢复 UFS `power/control=auto`、`clkgate_enable=1`、`auto_hibern8=150000`、`min_freq=37.5 MHz`；恢复 `pcie_aspm/policy=default`（保持 PCIe `power/control=on` 不进 D3cold，保证 Wi-Fi 6 零掉线） | CPU 8 核可进 `rail-power-collapse`，UFS 降频 8× 并自动休眠 |
 | **`dbr-screenoff-powersave` + `.service`** | 零 fork 监听 `RT4539 bl_power`：息屏自动开启 Wi-Fi `power_save on`、大核/超大核限频至 `1.056 / 1.075 GHz`、GPU `autosuspend_delay_ms=200`；若未连电脑传数据（`udc/state != configured`），自动解绑 `usb_gadget/g1/UDC` 并将 USB 控制器与 HS-PHY 切为 `power/control=auto`；亮屏毫秒级恢复原样（全程不影响 Type-C PD/QC 充电与旁路直供） | 彻底消灭 `dwc3` `230 次/秒` 中断风暴，USB 三件套达到 `100.0%` 休眠 |
-| **`dbr-mpencil.py`** | 息屏（`bl_power != 0`）时暂停 `166 Hz` SPI 帧轮询与 BlueZ 扫描；亮屏秒恢复 | 消除息屏高频用户态唤醒 |
+| **`dbr-mpencil.py`** | 息屏（`bl_power != 0`）时暂停 SPI 帧轮询与 BlueZ 扫描；亮屏秒恢复 | 消除息屏高频用户态唤醒 |
 | **`pen-link-keepalive.py`** | 先查 BlueZ `Notifying` 属性避免重复调用 `StartNotify`，息屏或已稳定订阅时轮询拉长至 `5s` | 大幅降低 `bluetoothd`/D-Bus 唤醒 |
 | **`dbr-sysmon@dbr-w10/extension.js`** | 息屏且弹窗收起时暂停 2 秒定时重绘（亮屏或展开弹窗立即刷新） | 停止重置 Adreno 650 自动挂起计时器，GPU 休眠率从 ~3% 升至 `97.6%` |
-| **`qcom-camss.ko`**（[`drivers/camera-fixes/kernel-patches/camss-video-runtime-pm-prepare-streaming.patch`](../drivers/camera-fixes/kernel-patches/camss-video-runtime-pm-prepare-streaming.patch)） | 反向移植上游 `vb2_ops.prepare_streaming` / `unprepare_streaming`，将 `v4l2_pipeline_pm_get/put` 从 `video_open/release` 移至真正取流阶段（不禁用 PipeWire/WirePlumber，不影响前后摄与相机助手） | 解决 PipeWire 常驻打开 `/dev/video0` 导致 `ac6a000.camss`（`titan_top_gdsc`、`ife_0_gdsc`、MNOC 总线与 `vreg_l5a_0p88`/`vreg_l9a_1p2`）24 小时不休眠的问题，实现闲置 `100.0% suspended`、开流秒醒、停流秒睡（提前扫清阶段 3 `CXSD/AOSD` 拦路虎） |
+| **`qcom-camss.ko`**（[`drivers/camera-fixes/kernel-patches/camss-video-runtime-pm-prepare-streaming.patch`](../drivers/camera-fixes/kernel-patches/camss-video-runtime-pm-prepare-streaming.patch)） | 反向移植上游 `vb2_ops.prepare_streaming` / `unprepare_streaming`，将 `v4l2_pipeline_pm_get/put` 从 `video_open/release` 移至真正取流阶段 | `ac6a000.camss` + `cci0/1` 闲置 `100.0% suspended`、开流秒醒、停流秒睡（扫清阶段 3 `CXSD/AOSD` 拦路虎） |
 
 ---
 
-## 三、实机硬件测量数据与 A/B 验证证据
+## 三、阶段 2d 突破：双 DSI + DPU 真 DPMS 断电与零花屏亮屏（已实机验收）
 
-### 1. `dwc3` 230 次/秒中断风暴 A/B 实测（亮屏插电 `udc_state=not attached`）
+> 对应完整 8 文件内核补丁见 [`kernel/patches/0007-phase2d-dpms-dpu-perf.patch`](../kernel/patches/0007-phase2d-dpms-dpu-perf.patch)，配套设备树见 [`dts/fcam-memfix.dts`](../dts/fcam-memfix.dts)（已为 `pm8941-pwrkey` 补齐 `wakeup-source;`），配套触控驱动见 [`drivers/pen-probe/dbr_pen_probe.c`](../drivers/pen-probe/dbr_pen_probe.c)（v5），配套电源键守护见 [`rootfs-overlay/usr/local/bin/dbr-powerkey-lock`](../rootfs-overlay/usr/local/bin/dbr-powerkey-lock)（v3.1）。
+
+### 1. 攻克的四大底层花屏/黑屏根因
+
+在双 DSI C-PHY 120 Hz 级联双 ILI9882 TDDI（`huawei,dbr-w00-190` / `panel-novatek-nt36523.c`）上逐轮压测排查并视频逐帧分析后，定位并一次性根治了 4 个叠加缺陷：
+
+1. **7nm DSI PHY PLL 偏置计数失衡与热启重锁（`dsi_phy_7nm.c`）**：
+   - 补齐 `pll_enable_lock` + `pll_enable_cnt` 与 `boot_pll_held` 记账，在 `set_rate` / `enable` / `disable` 路径精准配平 `REG_DSI_7nm_PHY_CMN_CTRL_0` 偏置电源开关，避免反复 DPMS OFF↔ON 时主/从 PHY 锁相环失锁或双路相位漂移。
+2. **双 DSI 主/从主机与面板上/下电时序配平（`dsi_host.c`、`dsi_manager.c`、`panel-novatek-nt36523.c`）**：
+   - 修正 `msm_dsi_manager` 在双链路（bonded DSI）tear-down 与 bring-up 阶段主从 PHY/Host 时钟与命令通道开启/关闭顺序，并在 `panel-novatek-nt36523.c` 下电/上电时序中补足复位与偏置稳定窗口，彻底消除“下半屏黑/半屏条纹/开机残留脏帧”。
+3. **`RT4539` 背光同步门控消除亮屏红闪与脏帧露出（`rt4539-bl.c`）**：
+   - 关屏时先拉黑背光再断 DSI；亮屏时在双 DSI 视频流与首帧稳定扫描输出之后再点亮 `RT4539` 背光，彻底消除亮屏瞬间可见的 1 帧花屏/红闪。
+4. **DPU 唤醒首帧欠频欠带宽导致的瞬时花屏与黑屏卡帧（`dpu_plane.c`、`dpu_core_perf.c`、`dpu_kms.c`）**：
+   - 视频逐帧分析发现，此前仅在手工锁屏后随机触发、轻触屏幕即恢复的“黑屏/局部花屏”源自 `msm_dpu` 从 DPMS OFF 唤醒进入首个原子提交时，核心时钟/总线带宽计算偏低引发 DPU underrun（丢帧/错行），轻触触发下一帧提交后带宽抬升才恢复。
+   - 阶段 2d 在 `dpu_core_perf.c` / `dpu_plane.c` / `dpu_kms.c` 补齐 DPMS 恢复阶段性能底线与平面状态同步，实测 **手动锁屏 7/7 轮 0 花屏、0 半屏黑、0 红闪**（且无需触屏唤醒画面）。
+
+### 2. 配套触控、电源键与手写笔协同升级
+
+- **`dbr_pen_probe.ko`（v5）**：在 `spi14.0`（`tchip,ilitek`）上注册原生 `drm_panel_follower` + 幂等 IRQ 屏蔽：
+  - `panel_unpreparing`：在面板供电跌落前取消工作队列、屏蔽 SPI IRQ、释放全部触控槽位并静默 SPI 总线（息屏时 `880000.spi` 与 `ilitek_dbr_fix` 中断彻底归零）；
+  - `panel_prepared`：面板重新上电后立即解除 IRQ 屏蔽实现秒级触控响应，120 ms 后自动校验帧流并在需要时自动重载 TDDI IRAM 固件与 `0xA6` 240 Hz 手写笔模式。
+  - 同时新增 `poll()`/`wait_queue` 事件唤醒，配合 `dbr-mpencil.py` v3.1 的 `select.poll()` + `os.pread()` + `Nice=-10` + BlueZ LE `7.5–15 ms` 连接间隔，大幅降低 GIMP 3.2 绘画延迟。
+- **`dbr-powerkey-lock`（v3.1）**：
+  - 默认采用真 DPMS 模式（通过 `/etc/dbr-w10/screenoff-mode` 支持 `dpms` / `backlight` 一键热切回退）；
+  - `EVIOCGRAB` 独占监听 `event0`（`pm8941_pwrkey`）与 `event1`（`pm8941_resin`），亮屏发送 `KEY_WAKEUP` (`143`) 精准唤起 GNOME/Mutter 输出并保持 **`开机键 + 音量-` 短按截屏**。
+- **同步打磨完成的桌面与手写笔体验**：
+  - **`dbr-mpencil.py`（v3.1）**：内置监听 Mutter `DisplayConfig.MonitorsChanged`，自动四向同步旋转（`0/1/2/3`），移除会触发 Mutter 50.1 竖屏缩放 Bug（MR !4898）的 `libwacom` 覆盖文件；
+  - **`scripts/fix_ding_rotation.sh`**：修复 Ubuntu 26.04 DING 桌面图标扩展在 Wayland 下竖屏转横屏被 GTK3 `resizeWindow()` 截断至 `1600 px` 的问题（改为 `_createGridWindows()` 重建满屏网格）及短文件名幽灵悬浮提示；
+  - **`libdbr-stylus-cursor.so`（v4.3）+ `osk-button@dbr-w10`（v4.1）**：Pre-Wayland 事件分流让自定义白/蓝圆环准星在桌面、GIMP、浏览器全局可见（落笔即时隐藏不挡笔尖、离屏 0ms 隐藏）；同时通过物理 `/dev/input/event*` 鼠标白名单 + 双渲染器总闸（`MetaCursorRendererNativeClass` 硬件 `Plane 77` + `MetaCursorRendererClass` 手写笔软件 Overlay）彻底封死 360° 旋转后的残留黑箭头（外接实体蓝牙/USB 鼠标仍可正常出指针）。
+
+---
+
+## 四、实机硬件测量数据与阶段演进对比
+
+> **测量踩坑提醒（给后续开发者与 AI 助手）**：测试息屏待机功耗前务必检查 `/run/dbr-pen-charger/status`！若磁吸 M-Pencil 恰好处于无线充电状态（`CPS8601` 升压输出 `1.3–2.2 W`，折合电池端约 `1.5 W`），会导致整机息屏读数虚高约 `1.5 W` 且 `98c000.i2c` 出现 `65 次/秒` 中断。确认 `state=FULL` 或 `IDLE`（未充电）后再采样方可得到准确的平板自身功耗。
+
+### 全阶段不插电息屏待机功耗对比（同口径 `dby-fg`、`online=0`）
+
+| 指标 | 优化前基线（假息屏） | 阶段 1.5（软件 + `camss` PM） | **阶段 2d（真 DPMS 断电，当前实机）** | 相对原版变化 |
+| :--- | :---: | :---: | :---: | :---: |
+| **息屏待机功耗（`dby-fg`）** | `-2.92 W`（`2.54 ~ 5.83 W`） | `-1.916 W`（稳态 `-1.823 W`） | **均值 `-0.877 W` / 底噪 `-0.748 W`** | **净降 `70.0% ~ 74.4%`** |
+| **屏幕双 DSI + `ILITEK_TDDI`** | 120 Hz 常亮，`240 次/秒` SPI 中断 | 120 Hz 常亮，`240 次/秒` SPI 中断 | **真 DPMS 断电 + `drm_panel_follower` 静默** | 削去最大硬件耗电大头（`-1.0+ W`） |
+| **亮屏稳定性（手动锁屏复测）** | 假息屏仅关背光 | 假息屏仅关背光 | **7/7 轮 0 花屏 / 0 半屏黑 / 0 红闪** | 触摸、M-Pencil、前/后摄 0 回归 |
+| **相机 ISP (`ac6a000.camss` + `cci0/1`)** | `100%` 活跃 | `100.0%` `suspended` | **`100.0%` `suspended`** | 释放 `titan_top_gdsc` / MNOC |
+| **USB 控制器 & HS-PHY (`dwc3`)** | `0%` 休眠，`230.0 次/秒` | `100.0%` `suspended`，`0.0/s` | **`100.0%` `suspended`，`0.0/s`** | 彻底静音 |
+| **Adreno 650 GPU** (`3d00000.gpu`) | ~`3%` 休眠 | `97.6%` `suspended` | **`97%+` `suspended`** | 消除持续唤醒 |
+| **CPU `rail-power-collapse` (`state1`)** | 8 核全 **`0%`** | `c4..c7 > 92%` | **全核可进深度空闲** | 为阶段 3 `s2idle` 打通地基 |
+
+### 阶段 1 `dwc3` 230 次/秒中断风暴 A/B 实测（亮屏插电 `udc_state=not attached`）
 
 | 测试条件 | `dwc3` 中断速率（2 秒窗口） | 结论 |
 | :--- | :---: | :--- |
 | 基线（`g1/UDC=a600000.usb`，`power/control=on`） | `460 次 / 2s`（**`230.0 次/秒`**） | 未连电脑也在持续风暴 |
 | 仅设 `88e3000.phy` / `a6f8800.usb` / `a600000.usb` 为 `power/control=auto`（保持 UDC 绑定） | `460 次 / 2s`（**`230.0 次/秒`**） | 单开 `auto` 无法止血 |
-| 解绑 `g1/UDC` + 设 `power/control=auto` | **`0 次 / 2s`（`0.0 次/秒`）** | 彻底归零；回绑 `a600000.usb` 后 `serial-getty@ttyGS0` 正常、`dmesg` 0 报错、`dby-chg` 充电/旁路完全不受影响 |
-
-### 2. 不插电息屏 30 秒实测对比（同口径 `dby-fg`、`bl_power=4`、`online=0`）
-
-> **测量踩坑提醒（给后续开发者与 AI 助手）**：测试息屏待机功耗前务必检查 `/run/dbr-pen-charger/status`！若磁吸 M-Pencil 恰好处于无线充电状态（`CPS8601` 升压输出 `1.3–2.2 W`，折合电池端约 `1.5 W`），会导致整机息屏读数虚高至 `-3.58 W` 且 `98c000.i2c` 出现 `65 次/秒` 中断。确认 `state=FULL` 或 `IDLE`（未充电）后再采样方可得到准确的平板自身功耗。
-
-| 指标 | 优化前基线（4.64h 均值） | 阶段 1.5（重启前） | **最终完全体（`camss` 修复 + 重启生效，30s）** | 变化 |
-| :--- | :---: | :---: | :---: | :---: |
-| **息屏待机功耗（`dby-fg`）** | `-2.92 W`（`2.54 ~ 5.83 W`） | `-1.963 W`（稳态 `-1.838 W`） | **`-1.916 W`（`-472.9 mA`）**，稳态 **`-1.823 W`（`-449.7 mA`）** | **净降 `34.4% ~ 37.6%`** |
-| **相机 ISP (`ac6a000.camss` + `cci0/1`)** | `100%` 活跃 | `100%` 活跃 | **三件套全 `100.0%` `suspended`**（`0 ms` 活跃） | 释放 `titan_top_gdsc` / MNOC |
-| **USB 控制器 & HS-PHY** | `0%` 休眠，`230.0 次/秒` | `100.0%` `suspended`，`0.0/s` | **三件套全 `100.0%` `suspended`**（`0 ms` 活跃），**`0.0 次/秒`** | 彻底静音 |
-| **Adreno 650 GPU** (`3d00000.gpu`) | ~`3%` 休眠 | `96.6%` `suspended` | **`97.6%` `suspended`**（`gpu-irq` 跌出中断榜前 15） | 消除持续唤醒 |
-| **UFS 闪存** (`1d84000.ufshc`) | `0%` 休眠，锁 `300 MHz` | `57.3%` `suspended` | **`73.3%` `suspended` @ `37.5 MHz`** | 频率降 8× |
-| **CPU `rail-power-collapse` (`state1`)** | 8 核全 **`0%`** | `c4..c7`: `91.7%–94.6%` | **`c4: 94.5%`、`c5: 98.3%`、`c6: 96.7%`、`c7: 92.1%`**；`c2/c3 > 90%`、`c0: 46.0%` | 全面进深度空闲 |
-| **前/后摄与亮屏恢复验收** | — | 亮屏全恢复 | 前置 `hi846` → 后置 `s5k3l6` → 前置三轮拉流均 `exit=0` 满帧、停流秒回 `suspended`、`dmesg` 0 报错 | 0 回归、0 报错 |
+| 解绑 `g1/UDC` + 设 `power/control=auto` | **`0 次 / 2s`（`0.0 次/秒`）** | 彻底归零；回绑后串口/充电/旁路全正常 |
 
 ---
 
-## 四、为何 `-1.84 W ~ -1.96 W` 是“假息屏”的软件底线？（阶段 2/3 真深度睡眠卡点清单）
+## 五、下一步：阶段 3 真 `s2idle` 与 SM8250 `AOSD`/`CXSD` 深度睡眠计划
 
-30 秒中断与 Runtime PM 透视暴露了剩余全部耗电源及后续攻克真 **`s2idle` + CXSD/AOSD** 的代码级卡点（均已对照运行中 `6.12.0` 内核配置、`dts/fcam-memfix.dts` 与驱动源码核实）：
+当前阶段 2d 已将息屏待机压到 **`-0.75 ~ -0.88 W`**（电池续航由 ~5 小时提升至 **~30–36 小时**），并且已经提前扫清了阶段 3 的四大前置障碍：
+- ✅ 双 DSI + `NT36523` + `msm_dpu` 真 DPMS 断电/恢复稳定（`0007-phase2d-dpms-dpu-perf.patch`）；
+- ✅ `ILITEK_TDDI` 已接入 `drm_panel_follower`（`dbr_pen_probe.c` v5）；
+- ✅ `pm8941-pwrkey` 已在 `dts/fcam-memfix.dts` 补齐 `wakeup-source;`；
+- ✅ `ac6a000.camss` 与 `dwc3` 均已实现闲置 100% Runtime Suspend，`dby-chg.c` 使用 `system_freezable_wq` 不会在睡眠期间产生幽灵唤醒。
 
-1. **双 DSI 120 Hz 显示链路与 `ILITEK_TDDI` 触控（最大物理硬墙，约 `~1.5 W+`）**：
-   - 息屏中断榜首位：`880000.spi`（`120.0 次/秒`）+ `ilitek_dbr_fix`（`120.0 次/秒`）= **`240.0 次/秒`**，叠加 `NT36523` 屏幕 IC、`msm_dpu` 与 ±5.5 V 偏置供电持续通电。
-   - **代码级阻塞点 1（`ilitek_ipio` 驱动）**：当前触控驱动仅注册了已废弃的 `fb_register_client()`（**无 `drm_panel_follower`，无 `dev_pm_ops`**），即便 `dts/fcam-memfix.dts` 已配置 `panel = <0x3d>;`，真 DPMS 关屏或 `s2idle` 时也不会配合屏幕下电与唤醒重载 IRAM 固件。阶段 2 需补齐 `drm_panel_add_follower()` 与 `DEFINE_SIMPLE_DEV_PM_OPS`，并在唤醒后按时序恢复 `ILITEK` 固件与 `0xA6` 手写笔模式。
-   - **代码级阻塞点 2（双 DSI `msm_dpu` 拆建）**：需参考同芯片 + 同款 `novatek,nt36523` 双 DSI 面板的社区机型（如 `xiaomi-elish` 在主线 6.15+ 的同步修复），先独立打通反复 `DPMS OFF ↔ ON` 零 `-22` 报错、零错相花屏。
-2. **电源键缺少 `wakeup-source;`**：
-   - 在 `dts/fcam-memfix.dts` 中，仅音量-（`pm8941-resin`）标注了 `wakeup-source;`，**电源键（`pm8941-pwrkey`）缺失 `wakeup-source;`**，进入真 `s2idle` 前需补全并验证 SPMI → PDC 唤醒通路。
-3. **内核启动参数与调试可观测性**：
-   - `/proc/cmdline` 仍带有 `clk_ignore_unused pd_ignore_unused`，会阻止未用时钟/电源域关闭；
-   - `CONFIG_QCOM_STATS=m` 已编译并自动加载（`c3f0000.rpmh-stats` 已绑定），但当前内核未开启 `CONFIG_PM_DEBUG=y`（无法使用 `pm_test` 逐层验证 `freezer → devices → platform → core`）；
-   - 已核实 `drivers/bypass-chg/dby-chg.c` 使用 `system_freezable_wq` 且仅将 USB 插拔设为唤醒源，**不会**在 `s2idle` 期间触发 30 秒幽灵唤醒；
-   - 原本常驻活跃的相机 ISP（`ac6a000.camss`）已通过上述 `camss-video-runtime-pm-prepare-streaming.patch` 彻底修复（闲置 `100.0% suspended`）。
-   - **开发踩坑记录**：SM8250 下 `qcom-camss` 的 `csiphy0` 在设备树声明为 `LEVEL_HIGH (0x04)` 而驱动以 `IRQF_TRIGGER_RISING` 申请中断，因此同一次开机内 `modprobe -r qcom_camss && modprobe qcom_camss` 会报 `error -ENXIO: IRQ csiphy0 not found`，更新 `qcom-camss.ko` 后必须通过重启加载。
+**阶段 3 实施步骤（目标：`~0.15–0.25 W`，待机 4–7 天）**：
+1. 检查内核 `CONFIG_PM_DEBUG`、`/sys/power/state`、`/sys/power/mem_sleep` 与 `/sys/kernel/debug/qcom_stats/{rpmh_master_stats,soc_sleep_stats}`；
+2. 逐级执行 `pm_test` 隔离演练：**`freezer` → `devices` → `platform` → `processors` → `core`**，逐一排查 `ath11k_pci`、`dwc3`、`btqca`、`qcom-camss`、`ilitek_ipio`、`dbr_pen_probe`、`dby-chg` 的 suspend/resume 回调；
+3. 验证真 `echo freeze > /sys/power/state`（`s2idle`）+ 物理 `pm8941_pwrkey` 按键唤醒，排查唤醒后音频（`q6asm-dai`）、Wi-Fi、蓝牙、触控与手写笔恢复；
+4. 评估移除 `/proc/cmdline` 中的 `clk_ignore_unused pd_ignore_unused`，观测 `rpmh_master_stats` / `soc_sleep_stats` 中 **`AOSD` / `CXSD`** 驻留率并排查任何投票阻断者。
 
 ---
 
-## 五、回滚说明
+## 六、回滚说明
 
-若在特定环境下想临时停用息屏动态省电服务：
-```bash
-sudo systemctl disable --now dbr-screenoff-powersave.service
-```
-服务停止时会通过 `trap` 自动恢复满频 CPU、Wi-Fi Power Save 关闭、GPU `5000ms` 以及 `usb_gadget/g1/UDC` 绑定。
+- **临时切换回假息屏（仅关背光，不改内核）**：
+  ```bash
+  echo backlight | sudo tee /etc/dbr-w10/screenoff-mode
+  systemctl --user restart dbr-powerkey-lock.service
+  ```
+  切回真 DPMS 只需把 `backlight` 改回 `dpms` 并重启 `dbr-powerkey-lock.service`。
+- **临时停用息屏动态省电服务**：
+  ```bash
+  sudo systemctl disable --now dbr-screenoff-powersave.service
+  ```
+  服务停止时会通过 `trap` 自动恢复满频 CPU、Wi-Fi Power Save 关闭、GPU `5000ms` 以及 `usb_gadget/g1/UDC` 绑定。
+- **开发踩坑备注**：SM8250 下 `qcom-camss` 的 `csiphy0` 在设备树声明为 `LEVEL_HIGH (0x04)` 而驱动以 `IRQF_TRIGGER_RISING` 申请中断，因此同一次开机内热卸载重装 `qcom_camss` 会报 `-ENXIO`，更新 `qcom-camss.ko` 后请直接重启加载。

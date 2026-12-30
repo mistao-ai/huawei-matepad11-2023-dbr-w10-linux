@@ -8,7 +8,7 @@ Type=simple
 ExecStart=/usr/local/bin/dbr-mpencil.py
 Restart=always
 RestartSec=2
-Nice=-5
+Nice=-10
 
 [Install]
 WantedBy=multi-user.target
