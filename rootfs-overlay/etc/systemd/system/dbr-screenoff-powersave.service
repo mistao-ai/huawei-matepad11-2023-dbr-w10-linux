@@ -1,0 +1,12 @@
+[Unit]
+Description=DBR-W10 Dynamic Screen-Off Power Saver (Wi-Fi PS, CPU cap, GPU fast autosuspend, USB gadget PM)
+After=multi-user.target NetworkManager.service dbr-cpu7-stability.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/dbr-screenoff-powersave
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

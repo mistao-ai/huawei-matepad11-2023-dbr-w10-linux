@@ -255,7 +255,8 @@ run_cmd sudo chmod 755 \
   /usr/local/bin/dbr-* \
   /usr/local/bin/bt-pair-accessory.sh \
   /usr/local/bin/pen-link-keepalive.py \
-  /usr/local/sbin/dbr-usb-ncm.sh
+  /usr/local/sbin/dbr-usb-ncm.sh \
+  /usr/local/sbin/dbr-screenoff-powersave
 
 run_cmd sudo udevadm control --reload-rules
 run_cmd sudo udevadm trigger
@@ -295,6 +296,7 @@ run_cmd sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-
 run_cmd sudo systemctl daemon-reload
 run_cmd sudo systemctl enable --now \
   dbr-cpu7-stability.service \
+  dbr-screenoff-powersave.service \
   dbr-mpencil.service \
   dbr-pen-charger.service \
   dbr-unbind-lid.service \

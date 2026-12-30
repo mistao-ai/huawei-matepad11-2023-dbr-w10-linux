@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# DBR-W10 Dynamic Screen-Off Power Saver (Phase 1.5)
+# Watches RT4539 backlight bl_power with zero-fork reads:
+# - Screen OFF (bl_power != 0):
+#     * Wi-Fi Power Save ON
+#     * Cap big/prime CPU max freq (1.056 / 1.075 GHz)
+#     * Shorten Adreno 650 GPU autosuspend delay to 200ms
+#     * If USB gadget is NOT connected to a PC (udc state != configured),
+#       unbind configfs g1/UDC and allow dwc3 + HS-PHY runtime suspend
+#       (eliminates 230 IRQs/sec storm while unplugged or on wall charger;
+#       Type-C PD/QC charging via PM8150B is completely unaffected)
+# - Screen ON (bl_power == 0):
+#     * Instantly restore full CPU freq, GPU 5000ms, Wi-Fi PS off, and
+#       rebind USB gadget UDC if we unbound it.
+
+BL_PATH="/sys/class/backlight/rt4539-backlight/bl_power"
+POL4_MAX="/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq"
+POL7_MAX="/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq"
+GPU_DELAY="/sys/devices/platform/soc@0/3d00000.gpu/power/autosuspend_delay_ms"
+
+GADGET_UDC="/sys/kernel/config/usb_gadget/g1/UDC"
+UDC_STATE_PATH="/sys/class/udc/a600000.usb/state"
+USB_ROLE_PATH="/sys/class/usb_role/a600000.usb-role-switch/role"
+SAVED_UDC_FILE="/run/dbr-screenoff-saved-udc"
+USB_PM_NODES=(
+  "/sys/devices/platform/soc@0/88e3000.phy/power/control"
+  "/sys/devices/platform/soc@0/a6f8800.usb/a600000.usb/power/control"
+  "/sys/devices/platform/soc@0/a6f8800.usb/power/control"
+)
+
+POL4_FULL="$(cat /sys/devices/system/cpu/cpufreq/policy4/cpuinfo_max_freq 2>/dev/null || echo 2419200)"
+POL7_FULL="$(cat /sys/devices/system/cpu/cpufreq/policy7/cpuinfo_max_freq 2>/dev/null || echo 2841600)"
+POL4_IDLE="1056000"
+POL7_IDLE="1075200"
+
+read_sysfs() {
+  local path="$1" val=""
+  if [ -r "${path}" ]; then
+    IFS= read -r val < "${path}" || true
+  fi
+  printf '%s' "${val}"
+}
+
+write_if_writable() {
+  local val="$1" path="$2"
+  [ -w "${path}" ] && printf '%s\n' "${val}" > "${path}" 2>/dev/null || true
+}
+
+usb_restore_on() {
+  for node in "${USB_PM_NODES[@]}"; do
+    write_if_writable "on" "${node}"
+  done
+  if [ -f "${SAVED_UDC_FILE}" ]; then
+    local saved_udc cur_udc role
+    saved_udc="$(read_sysfs "${SAVED_UDC_FILE}")"
+    cur_udc="$(read_sysfs "${GADGET_UDC}")"
+    role="$(read_sysfs "${USB_ROLE_PATH}")"
+    if [ -n "${saved_udc}" ] && [ -z "${cur_udc}" ] && [ "${role}" != "host" ]; then
+      write_if_writable "${saved_udc}" "${GADGET_UDC}"
+      for iface in usb0 usb1; do
+        [ -d "/sys/class/net/${iface}" ] && ip link set "${iface}" up 2>/dev/null || true
+      done
+    fi
+    rm -f "${SAVED_UDC_FILE}"
+  fi
+}
+
+usb_powersave_off() {
+  local udc_state cur_udc
+  udc_state="$(read_sysfs "${UDC_STATE_PATH}")"
+  if [ "${udc_state}" = "configured" ]; then
+    # Active USB data connection to a PC — leave gadget untouched
+    return 0
+  fi
+  cur_udc="$(read_sysfs "${GADGET_UDC}")"
+  if [ -n "${cur_udc}" ] && [ -w "${GADGET_UDC}" ]; then
+    printf '%s\n' "${cur_udc}" > "${SAVED_UDC_FILE}" 2>/dev/null || true
+    printf '\n' > "${GADGET_UDC}" 2>/dev/null || true
+  fi
+  for node in "${USB_PM_NODES[@]}"; do
+    write_if_writable "auto" "${node}"
+  done
+}
+
+apply_screen_on() {
+  write_if_writable "${POL4_FULL}" "${POL4_MAX}"
+  write_if_writable "${POL7_FULL}" "${POL7_MAX}"
+  write_if_writable "5000" "${GPU_DELAY}"
+  iw dev wlp1s0 set power_save off 2>/dev/null || true
+  usb_restore_on
+  logger -t dbr-screenoff-powersave "Screen ON: restored CPU (${POL4_FULL}/${POL7_FULL}), GPU 5000ms, Wi-Fi PS off, USB gadget"
+}
+
+apply_screen_off() {
+  write_if_writable "${POL4_IDLE}" "${POL4_MAX}"
+  write_if_writable "${POL7_IDLE}" "${POL7_MAX}"
+  write_if_writable "200" "${GPU_DELAY}"
+  iw dev wlp1s0 set power_save on 2>/dev/null || true
+  usb_powersave_off
+  logger -t dbr-screenoff-powersave "Screen OFF: Wi-Fi PS on, CPU (${POL4_IDLE}/${POL7_IDLE}), GPU 200ms, USB PM auto/unbound"
+}
+
+trap apply_screen_on EXIT TERM INT
+
+last_state=""
+while true; do
+  cur="$(read_sysfs "${BL_PATH}")"
+  [ -z "${cur}" ] && cur="0"
+  state="on"
+  [ "${cur}" != "0" ] && state="off"
+
+  if [ "${state}" != "${last_state}" ]; then
+    if [ "${state}" = "off" ]; then
+      apply_screen_off
+    else
+      apply_screen_on
+    fi
+    last_state="${state}"
+  fi
+  sleep 1
+done

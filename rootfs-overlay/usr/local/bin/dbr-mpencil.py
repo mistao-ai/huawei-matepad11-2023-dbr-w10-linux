@@ -32,6 +32,15 @@ UUID_VENDOR_KEEPALIVE_PREFIX = "0000fe42"
 
 PROC_CMD = "/proc/dbr_pen_cmd"
 PROC_FRAME = "/proc/dbr_pen_frame"
+BL_POWER_PATH = "/sys/class/backlight/rt4539-backlight/bl_power"
+
+
+def is_screen_off():
+    try:
+        with open(BL_POWER_PATH, "r") as f:
+            return int(f.read().strip()) != 0
+    except OSError:
+        return False
 
 # Native portrait screen space (1600x2560) x10 sub-pixel
 # (GNOME Mutter rotates both ILITEK_TDDI and uinput ID_INPUT_TABLET by DSI-1's 90° CCW orientation)
@@ -495,8 +504,16 @@ class MPencilDaemon:
         active_dev_path = [None]
         hid_report_paths = [set()]
 
-        def try_subscribe():
+        poll_tick = [0]
+
+        def try_subscribe(force=False):
             nonlocal subscribed
+            poll_tick[0] += 1
+            if not force:
+                if is_screen_off():
+                    return not self.stop_evt.is_set()
+                if self.bt_connected and subscribed and (poll_tick[0] % 4 != 0):
+                    return not self.stop_evt.is_set()
             dev_path, conn, resolved, hid_chars, ka_chars = self._discover_pen_bluez(bus)
 
             if dev_path != active_dev_path[0]:
@@ -539,7 +556,7 @@ class MPencilDaemon:
             if path in hid_report_paths[0] and "Value" in changed:
                 self.on_ble_hid(bytes(int(b) for b in changed["Value"]))
             elif iface == "org.bluez.Device1" and ("Connected" in changed or "ServicesResolved" in changed):
-                try_subscribe()
+                try_subscribe(force=True)
 
         bus.add_signal_receiver(
             on_props,
@@ -548,10 +565,10 @@ class MPencilDaemon:
             path_keyword="path",
         )
 
-        try_subscribe()
+        try_subscribe(force=True)
         loop = GLib.MainLoop()
-        GLib.timeout_add(1500, try_subscribe)
-        GLib.timeout_add(400, lambda: (loop.quit(), False)[1] if self.stop_evt.is_set() else True)
+        GLib.timeout_add(2000, try_subscribe)
+        GLib.timeout_add(1000, lambda: (loop.quit(), False)[1] if self.stop_evt.is_set() else True)
         loop.run()
 
     def spi_worker(self):
@@ -560,10 +577,22 @@ class MPencilDaemon:
         miss_frames = 0
         no_pen_slot_streak = 0
         last_rearm_ts = 0.0
+        last_bl_chk = 0.0
+        screen_off = False
 
         while not self.stop_evt.is_set():
+            now_chk = time.monotonic()
+            if now_chk - last_bl_chk >= 0.25:
+                last_bl_chk = now_chk
+                screen_off = is_screen_off()
+            if screen_off:
+                if self.pen_in_prox:
+                    with self.state_lock:
+                        self._emit_leave_locked()
+                time.sleep(0.5)
+                continue
             if not self.bt_connected:
-                time.sleep(0.1)
+                time.sleep(0.25)
                 continue
 
             try:
@@ -673,9 +702,10 @@ class MPencilDaemon:
             except OSError:
                 dpms = "On"
 
-            if dpms != "On":
+            if dpms != "On" or is_screen_off():
                 was_off = True
                 frozen_since = None
+                time.sleep(0.6)
                 continue
 
             try:

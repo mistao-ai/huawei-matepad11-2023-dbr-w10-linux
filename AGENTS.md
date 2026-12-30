@@ -78,7 +78,7 @@
    # 合并 rootfs-overlay/etc 与 rootfs-overlay/usr 到根目录，确保可执行权限
    sudo cp -a rootfs-overlay/etc/. /etc/
    sudo cp -a rootfs-overlay/usr/. /usr/
-   sudo chmod 755 /usr/local/bin/dbr-* /usr/local/bin/bt-pair-accessory.sh /usr/local/bin/pen-link-keepalive.py /usr/local/sbin/dbr-usb-ncm.sh
+   sudo chmod 755 /usr/local/bin/dbr-* /usr/local/bin/bt-pair-accessory.sh /usr/local/bin/pen-link-keepalive.py /usr/local/sbin/dbr-usb-ncm.sh /usr/local/sbin/dbr-screenoff-powersave
 
    # 安装自研 GNOME 扩展（平板交互/通知/笔光标 + 顶栏硬件监控）并统一顶栏间距
    mkdir -p ~/.local/share/gnome-shell/extensions
@@ -103,7 +103,7 @@
    sudo update-desktop-database /usr/share/applications
    sudo systemctl daemon-reload
    sudo systemctl enable --now \
-     dbr-cpu7-stability.service dbr-mpencil.service dbr-pen-charger.service \
+     dbr-cpu7-stability.service dbr-screenoff-powersave.service dbr-mpencil.service dbr-pen-charger.service \
      dbr-unbind-lid.service dbr-usb-ncm.service pen-link-keepalive.service
    if [ -x /usr/local/bin/dbr-hexagonrpcd ]; then
      sudo systemctl mask iio-sensor-proxy.service
@@ -124,7 +124,8 @@
 5. **验收检查清单**：
    - `cat /proc/device-tree/model` 显示 `HUAWEI MatePad 11 (2023) DBR-W10`；
    - `depmod -nv 6.12.0 2>&1 | grep -i duplicate` 无重复模块警告，`modinfo -n hi846 s5k3l6 fp5510 dbr_pen_probe v4l2loopback snd-soc-dbr-tfa9874 es7243e qcom-camss i2c-qcom-cci dby-chg` 均指向单一正确路径；
-   - `iw dev wlp1s0 get power_save` 显示 `Power save: off`；
+   - `iw dev wlp1s0 get power_save` 亮屏时显示 `Power save: off`（息屏由 `dbr-screenoff-powersave.service` 自动切换为 `on`）；
+   - `systemctl is-active dbr-cpu7-stability.service dbr-screenoff-powersave.service` 均为 `active`，且 `cat /sys/devices/system/cpu/cpu0/cpuidle/state1/disable` 为 `0`（已释放 `rail-power-collapse` 与 UFS 省电，详见 [`docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md`](docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md)）；
    - `dmesg | grep -E 'HI846|dbr_pen_probe|tfa9874'` 确认前摄、触控/手写笔与功放全部加载正常；
    - `v4l2-ctl --list-devices` 可见 `MatePad Front Camera (/dev/video20)` 与 `MatePad Rear Camera (/dev/video21)`；
    - `systemctl --user is-active dbr-vcam-relay.service dbr-powerkey-lock.service` 均为 `active`，`systemctl is-enabled suspend.target` 显示 `masked`，且 `grep libdbr-no-dpms.so /proc/$(pgrep -x gsd-power)/maps` 与 `grep libdbr-stylus-cursor.so /proc/$(pgrep -x gnome-shell)/maps` 均有命中；

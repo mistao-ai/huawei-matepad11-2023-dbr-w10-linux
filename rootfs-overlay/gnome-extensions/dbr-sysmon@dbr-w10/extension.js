@@ -1246,6 +1246,14 @@ class SysMonIndicator extends PanelMenu.Button {
     // -------------------------------------------------------------------------
     // Telemetry Sampling (lightweight in background, full detail when open)
     // -------------------------------------------------------------------------
+    _isScreenBacklightOff() {
+        const raw = readText('/sys/class/backlight/rt4539-backlight/bl_power');
+        if (!raw)
+            return false;
+        const val = Number.parseInt(raw.trim(), 10);
+        return Number.isFinite(val) && val !== 0;
+    }
+
     _restartTimer() {
         if (this._pollTimerId) {
             GLib.source_remove(this._pollTimerId);
@@ -1255,6 +1263,10 @@ class SysMonIndicator extends PanelMenu.Button {
         this._pollTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
             if (this._destroyed)
                 return GLib.SOURCE_REMOVE;
+            // Pause background top-bar redraws while screen backlight is off so
+            // Mutter/Adreno 650 GPU can enter runtime suspend instead of waking every 2s.
+            if (!this._menuOpen && this._isScreenBacklightOff())
+                return GLib.SOURCE_CONTINUE;
             this._sampleAndRender(this._menuOpen);
             return GLib.SOURCE_CONTINUE;
         });
