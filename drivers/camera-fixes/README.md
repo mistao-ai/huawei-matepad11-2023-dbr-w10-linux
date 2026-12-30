@@ -8,6 +8,7 @@
 | :--- | :--- | :--- |
 | `i2c-qcom-cci-runtime-pm-reset.patch` | `i2c-qcom-cci.ko` | SM8250 下 CCI 经 runtime PM 断电恢复后队列 FSM 卡死导致前后切换报 `-110 (ETIMEDOUT)` 黑屏；在 `cci_resume()` 补做完整 `cci_reset()`，并将超时放宽至 `250ms` + 1 次重试 |
 | `camss-video-stream-unwind.patch` | `qcom-camss.ko` | `s_stream(1)` 中途报错时泄漏已启动 subdev 计数/供电，以及 `s_stream(0)` 遇到单个 subdev 报错提前 `return` 导致 CAMSS 永久卡死直至重启的问题 |
+| `camss-video-runtime-pm-prepare-streaming.patch` | `qcom-camss.ko` | 反向移植主线上游修复：将 `v4l2_pipeline_pm_get()` / `v4l2_pipeline_pm_put()` 从 `video_open()` / `video_release()` 迁至 `vb2_ops.prepare_streaming()` / `unprepare_streaming()`；解决 PipeWire/WirePlumber 常驻打开 `/dev/video0` 时 `ac6a000.camss`（`titan_top_gdsc`、`ife_0_gdsc`、`vreg_l5a_0p88`、`vreg_l9a_1p2` 与 4 条 MNOC 总线）24 小时不休眠的问题，实现闲置 `100.0% suspended`、开流即醒、停流秒睡（**注**：SM8250 下 `qcom-camss` 因 `csiphy0` 设备树 `LEVEL_HIGH` 与驱动 `IRQF_TRIGGER_RISING` 存在二次探测冲突，替换 `.ko` 后需**重启生效**，勿用 `modprobe -r` 热卸载） |
 | `s5k3l6-rotation-param.patch` | `s5k3l6.ko` | 新增 `rotation` 模块参数（默认 `180`），配合 `drivers/front-cam/hi846.c` 的 `rotation` 参数（默认 `0`）和 `/etc/modprobe.d/99-dbr-camera-rotation.conf` 解决横屏预览方向与后置上下倒置，无需重刷 DTB |
 
 > 预编译的 5 个 `.ko` 模块（含 `v4l2loopback.ko`）已打包在 Release `v1.0.2` 的 `dbr-w10-camera-modules-6.12.0.tar.gz` 中。
