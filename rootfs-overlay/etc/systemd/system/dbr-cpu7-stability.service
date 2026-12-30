@@ -1,5 +1,5 @@
 [Unit]
-Description=DBR-W10 SM8250 Hardware Tuning (Phase 1.5 Power Save: cpuidle state1 + UFS PM + PCIe ASPM default + GPU stock 587MHz)
+Description=DBR-W10 SM8250 Hardware Tuning (Phase 3c Power Save: cpuidle state1 + UFS spm_lvl=5 + GPU stock 587MHz)
 DefaultDependencies=no
 After=sysinit.target
 
@@ -8,14 +8,14 @@ Type=oneshot
 ExecStart=/bin/sh -c "\
 for c in /sys/devices/system/cpu/cpu*/cpuidle/state1/disable; do [ -f \"$c\" ] && echo 0 > \"$c\"; done; \
 U=/sys/devices/platform/soc@0/1d84000.ufshc; \
-[ -d \"$U\" ] && { echo auto > \"$U/power/control\" 2>/dev/null || true; echo 1 > \"$U/clkgate_enable\" 2>/dev/null || true; echo 150000 > \"$U/auto_hibern8\" 2>/dev/null || true; }; \
+[ -d \"$U\" ] && { echo auto > \"$U/power/control\" 2>/dev/null || true; echo 1 > \"$U/clkgate_enable\" 2>/dev/null || true; echo 150000 > \"$U/auto_hibern8\" 2>/dev/null || true; echo 5 > \"$U/spm_lvl\" 2>/dev/null || true; }; \
 [ -w /sys/class/devfreq/1d84000.ufshc/min_freq ] && echo 37500000 > /sys/class/devfreq/1d84000.ufshc/min_freq 2>/dev/null || true; \
 [ -w /sys/class/devfreq/3d00000.gpu/max_freq ] && echo 587000000 > /sys/class/devfreq/3d00000.gpu/max_freq || true; \
 [ -w /sys/devices/platform/soc@0/3d00000.gpu/power/autosuspend_delay_ms ] && echo 5000 > /sys/devices/platform/soc@0/3d00000.gpu/power/autosuspend_delay_ms || true; \
 [ -w /sys/devices/platform/soc@0/1c00000.pcie/power/control ] && echo on > /sys/devices/platform/soc@0/1c00000.pcie/power/control || true; \
 [ -w /sys/bus/pci/devices/0000:00:00.0/power/control ] && echo on > /sys/bus/pci/devices/0000:00:00.0/power/control || true; \
 [ -w /sys/bus/pci/devices/0000:01:00.0/power/control ] && echo on > /sys/bus/pci/devices/0000:01:00.0/power/control || true; \
-[ -w /sys/module/pcie_aspm/parameters/policy ] && echo default > /sys/module/pcie_aspm/parameters/policy 2>/dev/null || true; \
+[ -w /sys/module/pcie_aspm/parameters/policy ] && echo powersupersave > /sys/module/pcie_aspm/parameters/policy 2>/dev/null || true; \
 iw dev wlp1s0 set power_save off 2>/dev/null || true"
 RemainAfterExit=yes
 

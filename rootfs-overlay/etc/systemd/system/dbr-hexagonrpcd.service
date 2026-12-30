@@ -8,8 +8,8 @@ Type=simple
 User=fastrpc
 Group=fastrpc
 ExecStart=/usr/local/bin/dbr-hexagonrpcd -f /dev/fastrpc-sdsp -d sdsp -s -R /var/lib/dbr-sensors -O /var/lib/dbr-sensors/overlay
-Restart=on-failure
-RestartSec=3
+Restart=always
+RestartSec=2
 
 [Install]
 WantedBy=multi-user.target

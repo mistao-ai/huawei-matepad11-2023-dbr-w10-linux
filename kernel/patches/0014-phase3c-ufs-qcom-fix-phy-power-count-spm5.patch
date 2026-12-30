@@ -1,0 +1,39 @@
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -363,17 +363,31 @@
+ 
+ 	mode = host_params->hs_rate == PA_HS_MODE_B ? PHY_MODE_UFS_HS_B : PHY_MODE_UFS_HS_A;
+ 
++	/*
++	 * If PHY is already powered on (e.g. during spm_lvl=5 resume where
++	 * ufs_qcom_resume() powered it on before ufshcd_reset_and_restore()),
++	 * disable lane clocks and power off PHY before host reset so
++	 * phy_power_on() below cleanly re-initializes the PHY after reset and
++	 * power_count stays balanced (upstream 7bac65687510 + 7831003165d3).
++	 */
++	if (phy && phy->power_count) {
++		ufs_qcom_disable_lane_clks(host);
++		phy_power_off(phy);
++	}
++
+ 	/* Reset UFS Host Controller and PHY */
+ 	ret = ufs_qcom_host_reset(hba);
+ 	if (ret)
+ 		return ret;
+ 
+ 	/* phy initialization - calibrate the phy */
+-	ret = phy_init(phy);
+-	if (ret) {
+-		dev_err(hba->dev, "%s: phy init failed, ret = %d\n",
+-			__func__, ret);
+-		return ret;
++	if (!phy || !phy->init_count) {
++		ret = phy_init(phy);
++		if (ret) {
++			dev_err(hba->dev, "%s: phy init failed, ret = %d\n",
++				__func__, ret);
++			return ret;
++		}
+ 	}
+ 
+ 	ret = phy_set_mode_ext(phy, mode, host->phy_gear);

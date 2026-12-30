@@ -17,8 +17,8 @@
 1. **根治 SM8250 随机硬死机（XPU 内存黑洞 Bug）**：定位并修复设备树中重复 `/memory` 节点重新暴露 `0xbbb00000..0xc0000000`（69 MB 固件黑洞）以及 `0x80000000..0x90500000` 区间 4 处漏标 `no-map`（6.3 MB）的致命缺陷，彻底消除大文件写入、解包、浏览器多开时的单核 AXI 总线硬锁死。
 2. **前置摄像头（SK Hynix `HI846` 8MP）与后置摄像头（`S5K3L6` 13MP + `FP5510`）全面打通**：攻克 `gpio153` EGPIO 前摄供电、修复 SM8250 `i2c-qcom-cci` 休眠后切换超时与 `qcom-camss` 停流卡死、修正横屏方向与后置 180° 倒置；基于原厂 5 色温 CCM + `libcamera 0.7.0` SoftISP 补丁根治暗部偏紫/强光偏粉/逆光偏绿。
 3. **微信 / QQ / 飞书 / 腾讯会议通用摄像头 +「相机助手」**：通过 `v4l2loopback` + 零空闲占用接力服务 `dbr-vcam-relay` 让第三方视频通话软件默认调用前置摄像头且支持通话中随时热切后置（自动正立）；「相机助手」现已直接集成到顶栏硬件监控面板 `dbr-sysmon@dbr-w10`（紧凑单行前/后摄热切、实时串流状态徽章、后置 `fp5510` 四档快捷对焦与 GTK4 完整滑块浮窗 `dbr-camera-panel` 入口，原独立托盘 `dbr-camera-tray` 作为可选组件保留）。
-4. **华为 M-Pencil 2 代完整体验（四向自动旋转 + 低延迟 + 鸿蒙风格悬停准星 + 浮动通知）**：实现 240 Hz 压感与倾角输入、Wayland/Mutter 精准坐标系对齐；**`dbr-mpencil.py` v3.1** 内置 BlueZ 动态自动发现、`0.15s` 离屏抬笔看门狗、实时监听 Mutter `DisplayConfig.MonitorsChanged` 的四向自动旋转（`0/1/2/3`）以及 `select.poll()` + `os.pread` 事件唤醒（配合 `dbr_pen_probe.ko` v5 与 `Nice=-10` + BlueZ LE `7.5–15ms` 显著压低 GIMP 3.2 绘画延迟）；**`libdbr-stylus-cursor.so` v4.3**（Pre-Wayland 事件分流 + 物理 `/dev/input/event*` 鼠标白名单 + 封死 `MetaCursorRendererNative` 硬件 `Plane 77` 与 `MetaCursorRenderer` 软件 Overlay 双渲染器）彻底根治 360° 旋转残留黑箭头，并让 **`osk-button@dbr-w10` v4.1** 的白/蓝圆环准星在桌面、GIMP、浏览器全局可见且落笔自动隐藏不挡笔尖；配套 `scripts/fix_ding_rotation.sh` 修复 Ubuntu 26.04 DING 桌面图标在 Wayland 竖屏转横屏时的截断与短名幽灵提示；另有 `CPS8601` 磁吸无线充（`0.65s` 快速吸附检测）与鸿蒙风格顶部浮动通知胶囊。
-5. **阶段 2d 双 DSI + DPU 真 DPMS 断电息屏（待机功耗净降 70%–74%）+ 电源键平板手感 + 组合键截屏**：在阶段 1/1.5 软件与 `qcom-camss` Runtime PM 省电（`-2.92 W → -1.823 W`）基础上，新增 8 文件主线 6.12 内核补丁 **`kernel/patches/0007-phase2d-dpms-dpu-perf.patch`**（修复 `dsi_phy_7nm` PLL 偏置计数、双 DSI `dsi_host`/`dsi_manager` 主从开关时序、`panel-novatek-nt36523` 上下电序列、`rt4539-bl` 零红闪背光同步以及 `dpu_plane`/`dpu_core_perf`/`dpu_kms` 唤醒首帧欠频花屏），配合 `dts/fcam-memfix.dts` 为 `pm8941-pwrkey` 补齐 `wakeup-source;`、**`dbr_pen_probe.ko` v5**（`drm_panel_follower` 自动断电/重载固件）与 **`dbr-powerkey-lock` v3.1**（默认真 DPMS，通过 `/etc/dbr-w10/screenoff-mode` 支持 `dpms`/`backlight` 一键热切，保留 `开机键 + 音量-` 短按截屏），实测息屏待机进一步降至 **均值 `-0.877 W` / 底噪 `-0.748 W`**，连续 7/7 手动锁屏 DPMS 开关循环 **0 花屏 / 0 半屏黑 / 0 红闪**（详见 [`docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md`](docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md)）。
+4. **华为 M-Pencil 2 代完整体验（四向自动旋转 + 低延迟 + 休眠优雅断连 + 鸿蒙风格悬停准星 + 浮动通知）**：实现 240 Hz 压感与倾角输入、Wayland/Mutter 精准坐标系对齐；**`dbr-mpencil.py` v3.2** 内置 BlueZ 动态自动发现、`0.15s` 离屏抬笔看门狗、`systemd-logind PrepareForSleep` 延迟休眠锁（进 `s2idle` 前同步放笔、下发 `a6 00` 并优雅断开 BLE、唤醒后有界退避重连）、实时监听 Mutter `DisplayConfig.MonitorsChanged` 的四向自动旋转（`0/1/2/3`）以及 `select.poll()` + `os.pread` 事件唤醒（配合 `dbr_pen_probe.ko` v5 与 `Nice=-10` + BlueZ LE `7.5–15ms` 显著压低 GIMP 3.2 绘画延迟）；**`libdbr-stylus-cursor.so` v4.3**（Pre-Wayland 事件分流 + 物理 `/dev/input/event*` 鼠标白名单 + 封死 `MetaCursorRendererNative` 硬件 `Plane 77` 与 `MetaCursorRenderer` 软件 Overlay 双渲染器）彻底根治 360° 旋转残留黑箭头，并让 **`osk-button@dbr-w10` v4.1** 的白/蓝圆环准星在桌面、GIMP、浏览器全局可见且落笔自动隐藏不挡笔尖；配套 `scripts/fix_ding_rotation.sh` 修复 Ubuntu 26.04 DING 桌面图标在 Wayland 竖屏转横屏时的截断与短名幽灵提示；另有 **`dbr-pen-charger.py` v2** 驱动 `CPS8601` 磁吸无线充（`0.65s` 快速吸附检测 + 休眠前强制断电防带载）与鸿蒙风格顶部浮动通知胶囊。
+5. **阶段 3c 真 `s2idle` 深度睡眠 + `bi_tcxo=0`（待机功耗降耗 16.7 倍至 `~0.315 W`，理论待机 ~3.75 天）+ 电源键平板手感**：在阶段 2d 双 DSI + DPU 真 DPMS 断电（`0007-phase2d-dpms-dpu-perf.patch`，`-0.877 W`、7/7 零花屏）基础上，合入 **8 个阶段 3 主线 6.12 休眠补丁 `kernel/patches/0008..0015`**（修复 DPU/CCI 唤醒、LPASS ADSP 100% 休眠、`camcc`/`fp5510` 释放 `mmcx`、DTS 互连 `state_synced=1`、`fastrpc TASK_FREEZABLE` 根治 SLPI 唤醒崩溃、USB HS-PHY 断时钟、UFS `spm_lvl=5`、以及 PCIe 主机 `deinit→reinit` 唤醒 `100 ms` 恢复 QCA6390 Wi-Fi 6），配合 **`dbr-powerkey-lock` v4.1**（两段式平板休眠：按电源键先立刻真 DPMS 息屏不断网秒唤醒，拔电息屏满 `/etc/dbr-w10/s2idle-delay-sec` 默认 10 分钟自动转入真 `s2idle` 挂起，插电充电默认 `/etc/dbr-w10/s2idle-on-ac=0` 不断网；通过 `/etc/dbr-w10/screenoff-mode` 支持 `s2idle`/`dpms`/`backlight` 一键免重启切换，保留 `开机键 + 音量-` 短按截屏与唤醒后 `1.5s` 防误触去抖，并完整恢复 GNOME 原生「挂起」）、**`dbr-sensor-proxy` v2.1** + **`dbr-knuckle-screenshot` v2.1**（`PrepareForSleep` + `SIGUSR1/SIGUSR2` 让 SLPI 100% 休眠）及可随时开关的 `dbr-wifi-pcie-pm`（`/etc/dbr-w10/wifi-pcie-sleep`），实测不插电纯 `s2idle` 稳定在 **`~81 mA` / `~0.315 W`**（相比原版 `5.3 W` 降耗 **16.7 倍**，详见 [`docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md`](docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md)）。
 6. **SLPI 自动旋转、无极丝滑自动亮度与指关节双击截屏**：纯 Python `dbr-sensor-proxy`（`net.hadess.SensorProxy`）补偿 `rotation=90` 屏幕偏移实现四向精准自动旋转，外接蓝牙鼠标时自动保持横屏/当前方向不回跳竖屏；控制中心亮度条左侧太阳图标一键切换 60 fps 无极平滑自动亮度；新增 **`dbr-knuckle-screenshot`**（融合 400 Hz LIS2DW12 Z 轴冲击与本地 `32×50` 电容触摸矩阵）实现鸿蒙同款**指关节双击截屏**（附校准工具 `dbr-knuckle-calibrate`）。
 7. **顶栏硬件监控扩展（`dbr-sysmon@dbr-w10`）、麦克风完整修复与虚拟键盘深度优化**：自研自适应浅/深色毛玻璃硬件监控面板（SM8250 大小核频率/温度折线、8 GB 内存分布、`wlp1s0` 实时网速折线、`dby-fg` 电池与 PD/PPS 实时功率、硬件旁路直供/限充快捷控制、集成紧凑版「相机助手」、Adreno 650 频率/温度、360° 刷新动画、两步防误触重启到 U-Boot/Fastboot，同时统一收紧顶栏右侧图标间距）；完成四扬声器 `TFA9874` + `ES7243E` 麦克风（`MultiMedia3` + `52-dbr-mic-s16.conf`）全链路调优；`scripts/patch_gjsosk.py` 为 GJS 屏幕键盘提供全量简体中文汉化、新增 **`68键紧凑布局 (65%)`**、修复自由拖动与长按连发定时器泄漏。
 8. **PM8150B 硬件旁路直供（Bypass Charging）与充电上限保护**：基于 `dby-chg` 扩展硬件充电路径关断能力（[`drivers/bypass-chg/`](drivers/bypass-chg/)），在全流程 **968 组只读遥测实锤** 基础上（详见完整验证路径与开发记录 [`docs/DBR-W10_PM8150B旁路充电验证与开发记录.md`](docs/DBR-W10_PM8150B旁路充电验证与开发记录.md)），通过 `bypass_enable` 与 `charge_limit_pct`（`50%–95%` 含 `5%` 迟滞与 `≤20% / <3.70V` 低电兜底）在不掉 PD 9V 握手的前提下将 PM8150B 切换为系统直供（实测高负载下电池电流稳定在 `≈ -2.4 mA`、充电芯片降温 `18–22°C`）；配套 `71-dbr-bypass-chg.rules`（`plugdev` 组免 sudo 切换）、9 项宿主 C 单元测试、`install_bypass.sh` 自动原版备份与 `rollback_bypass.sh` 一键回滚。
@@ -73,10 +73,10 @@
 | **蓝牙** | WCN685x / QCA6390 BT | ✅ 正常 | 支持音频、键鼠与 M-Pencil 2/3 保活，蓝牙耳机/键鼠连接时自动弹窗显示电量 |
 | **USB Type-C OTG** | `dwc3` / `qcom-pmic-tcpm` | ✅ 正常 | 支持外接 U 盘、移动硬盘、键鼠、扩展坞与 USB CDC-NCM 网卡（`dbr-usb-ncm.sh`） |
 | **电池与充电** | `dby_chg` / `dby_fg_readonly` | ✅ 正常 | 电量/功率读取、PD/PPS 快充、PM8150B **硬件旁路直供与 50%–95% 充电上限**（实测电芯 `≈ -2.4 mA`）及浮动提示 |
-| **锁屏息屏 / 电源键** | `pm8941_pwrkey` + `dbr-powerkey-lock` v3.1 | ✅ 正常 | `dts` 已补 `wakeup-source;`；支持真 DPMS 息屏（默认）与 `/etc/dbr-w10/screenoff-mode` 一键回退背光模式，长按呼出关机菜单 |
+| **锁屏息屏 / 电源键** | `pm8941_pwrkey` + `dbr-powerkey-lock` v4.1 | ✅ 正常 | `dts` 已补 `wakeup-source;`；默认两段式休眠（先真 DPMS 秒亮不断网 → 拔电 10 分钟自动挂起 `s2idle`，充电不断网），支持 `/etc/dbr-w10/{screenoff-mode,s2idle-delay-sec,s2idle-on-ac}` 免重启调节与原生 GNOME 挂起 |
 | **顶栏状态监控与虚拟键盘** | `dbr-sysmon@dbr-w10` + `patch_gjsosk.py` + `fix_ding_rotation.sh` | ✅ 正常 | 顶栏紧凑单胶囊硬件监控弹窗（集成旁路直供/限充、相机助手）；GJS OSK 全量中文 + 68 键；修复 DING Wayland 旋转截断 |
 | **内置分区防护** | udev 规则 | ✅ 正常 | `99-hide-internal-ufs.rules` 隐藏原厂 UFS 小卷，避免误挂载（不影响外接 OTG） |
-| **真 DPMS & 深度休眠 (`s2idle`)** | `0007-phase2d-dpms-dpu-perf.patch` + `dbr-screenoff-powersave` | ✅ 阶段 2d 已完成 / ⏳ 阶段 3 进行中 | 阶段 2d 真 DPMS 断电已将息屏待机从 `-2.92 W` 降至 **`-0.877 W`（底噪 `-0.748 W`，降幅 70%–74%）**；即将进入阶段 3 `pm_test` 与 `s2idle`/`AOSD`/`CXSD` 攻坚（详见 `docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md`） |
+| **真 DPMS & 深度睡眠 (`s2idle`)** | `0007..0015` 补丁集 + 全套 `system-sleep` 钩子 | ✅ 阶段 3c 已完成 | 阶段 3c 真 `s2idle` + `bi_tcxo=0` + ADSP/SLPI 100% 休眠 + UFS `spm_lvl=5` + PCIe `deinit→reinit`（`100 ms` 恢复 Wi-Fi 6），实测待机 **`~0.315 W`（`~81 mA`，较 5.3 W 降耗 16.7×、理论约 3.75 天）**，详见 `docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md` |
 
 ---
 
@@ -191,7 +191,15 @@
 │   └── dbr-w00-fcam-memfix.its
 ├── kernel/
 │   └── patches/
-│       └── 0007-phase2d-dpms-dpu-perf.patch # 阶段 2d 主线 6.12 8 文件真 DPMS / 双 DSI / DPU 防花屏核心补丁
+│       ├── 0007-phase2d-dpms-dpu-perf.patch               # 阶段 2d 真 DPMS / 双 DSI / DPU 防花屏核心补丁
+│       ├── 0008-phase3a-s2idle-resume-fixes.patch         # 阶段 3a s2idle 唤醒修复（DPU/CCI）
+│       ├── 0009-phase3d-lpass-adsp-sleep-pm.patch         # 阶段 3d LPASS 音频休眠释放 ADSP
+│       ├── 0010-phase3e-camcc-mmcx-pm.patch               # 阶段 3e camcc 休眠释放 mmcx
+│       ├── 0011-phase3b-dts-icc-active-only-disable-tz-nodes.patch # 阶段 3b DTS 互连 sync_state 与 TZ 节点清理
+│       ├── 0012-phase3-fastrpc-freezable-wait-slpi-s2idle.patch    # 阶段 3 FastRPC TASK_FREEZABLE 根治 SLPI 唤醒崩溃
+│       ├── 0013-phase3c-snps-femto-v2-clk-suspend.patch   # 阶段 3c USB HS-PHY 休眠释放 bi_tcxo
+│       ├── 0014-phase3c-ufs-qcom-fix-phy-power-count-spm5.patch    # 阶段 3c UFS spm_lvl=5 PHY 计数修复
+│       └── 0015-phase3c-pcie-qcom-suspend-deinit-resume-reinit.patch # 阶段 3c PCIe 休眠反初始化与 100ms 链路重建
 ├── drivers/                          # 自编译内核模块源码、补丁与用户态拦截库
 │   ├── bypass-chg/                   # PM8150B 硬件旁路直供与充电上限驱动（README / dby-chg.c / 单测 / 安装与回滚脚本）
 │   ├── pen-probe/                    # dbr_pen_probe.c (v5: drm_panel_follower + poll 低延迟唤醒)
@@ -214,19 +222,21 @@
 │   └── patch_gjsosk.py               # GJS 屏幕键盘全量简体中文汉化 + 68 键布局 + 防连发泄漏补丁
 └── rootfs-overlay/                   # 平板 Ubuntu 端自定义配置、服务与扩展
     ├── etc/
+    │   ├── dbr-w10/                  # screenoff-mode, s2idle-delay-sec (600), s2idle-on-ac (0), wifi-pcie-sleep (1)
     │   ├── environment.d/            # 90-dbr-libcamera-softisp.conf, 91-dbr-mutter-noubwc.conf
     │   ├── modules-load.d/           # dbr-hardware.conf, dbr-camera.conf, dbr-pen-probe.conf, 99-dbr-v4l2loopback.conf
     │   ├── modprobe.d/               # 99-dbr-stability.conf, 99-dbr-camera-rotation.conf, 99-dbr-v4l2loopback.conf
     │   ├── NetworkManager/
     │   ├── systemd/
     │   │   ├── logind.conf.d/        # 99-dbr-powerkey.conf
-    │   │   ├── sleep.conf.d/         # 99-dbr-disable-suspend.conf
+    │   │   ├── sleep.conf.d/         # 99-dbr-s2idle.conf (AllowSuspend=yes, SuspendState=freeze)
     │   │   ├── system/               # 10 个硬件/息屏省电/传感器/指关节系统服务 + logind/udevd/oomd 防看门狗误杀 drop-in
     │   │   └── user/                 # dbr-vcam-relay, dbr-camera-tray, dbr-powerkey-lock + gsd-power / gnome-shell / pipewire drop-in
     │   ├── udev/rules.d/             # 70-dbr-powerkey.rules (含音量减与 uinput), 71-dbr-bypass-chg.rules, 80-dbr-mpencil.rules, 99-dbr-dma-heap.rules 等
     │   └── wireplumber/wireplumber.conf.d/ # 51-dbr-speaker-s16.conf, 52-dbr-mic-s16.conf, 99-dbr-ignore-v4l2loopback.conf
     ├── usr/
-    │   ├── local/bin/                # dbr-mpencil.py, dbr-pen-charger.py, dbr-sensor-proxy, dbr-knuckle-screenshot, dbr-knuckle-calibrate, dbr-powerkey-lock, dbr-vcam-relay, dbr-camera-panel, dbr-camera-tray 等
+    │   ├── lib/systemd/system-sleep/ # dbr-slpi-sensors-sleep, dbr-usb-pm-sleep, dbr-wifi-pcie-pm, dbr-pen-charger-sleep, dbr-ilitek-resume
+    │   ├── local/bin/                # dbr-mpencil.py (v3.2), dbr-pen-charger.py (v2), dbr-sensor-proxy (v2.1), dbr-knuckle-screenshot (v2.1), dbr-powerkey-lock (v4.1) 等
     │   ├── local/sbin/               # dbr-usb-ncm.sh, dbr-screenoff-powersave
     │   └── share/
     │       ├── alsa/ucm2/
@@ -404,7 +414,7 @@ sudo sync && sudo reboot
 
 - [x] **息屏待机软件层深度省电（阶段 1 + 1.5 + `qcom-camss` PM 修复）**：释放 8 核 `cpuidle/state1` 与 UFS 休眠降频、新增 `dbr-screenoff-powersave` 息屏动态省电并消除 `dwc3` `230 次/秒` 中断风暴（USB 100% 挂起）、反向移植 `qcom-camss` 上游 `prepare_streaming` 补丁实现相机 ISP 闲置 100% 挂起，假息屏待机功耗实测从 `-2.92 W` 降至 `-1.916 W`（稳态 `-1.823 W`）。
 - [x] **阶段 2d 双 DSI + DPU 真 DPMS 断电息屏 & M-Pencil / 旋转光标体验打磨**：合入 `kernel/patches/0007-phase2d-dpms-dpu-perf.patch`、`pm8941-pwrkey` `wakeup-source;`、`dbr_pen_probe.c` v5（`drm_panel_follower` + 低延迟 `poll()`）、`dbr-powerkey-lock` v3.1、`dbr-mpencil.py` v3.1（四向自动旋转 + 低延迟）、`scripts/fix_ding_rotation.sh`、`libdbr-stylus-cursor.so` v4.3 与 `osk-button@dbr-w10` v4.1，息屏待机实测降至 **均值 `-0.877 W` / 底噪 `-0.748 W`（较原版净降 70%–74%）**，7/7 手动锁屏 DPMS 开关 0 花屏/0 黑屏/0 红闪，详见 [`docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md`](docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md)。
-- [ ] **阶段 3 真 `s2idle` 与 SM8250 `AOSD`/`CXSD` 深度睡眠**：开展 `pm_test`（`freezer → devices → platform → processors → core`）分级演练，打通真实 `s2idle` + `pm8941_pwrkey` 按键唤醒与 `rpmh_master_stats`/`soc_sleep_stats` 调优，向 `~0.15–0.25 W` 推进。
+- [x] **阶段 3（3a/3b/3c/3d/3e）真 `s2idle` 与 `bi_tcxo=0` 全链路落地**：合入 `kernel/patches/0008..0015`、`fp5510.c` 延迟恢复、`dbr-powerkey-lock` v4.1、`dbr-mpencil.py` v3.2、`dbr-pen-charger.py` v2、`dbr-sensor-proxy` v2.1、`dbr-knuckle-screenshot` v2.1 及全套 `system-sleep` 钩子；实现 `bi_tcxo=0`、`xo/cx/mx/mmcx=0`、`ADSP/SLPI` 双 100% 休眠（0 崩溃）、UFS `spm_lvl=5`、PCIe `deinit→reinit`（`100 ms` 恢复 Wi-Fi 6），实测不插电纯 `s2idle` 待机降至 **`~0.315 W`（`~81 mA`，较原版 `5.3 W` 降耗 16.7 倍，理论纯待机约 3.75 天）**，并完成 22 项遗留资源硅片级扫雷边界实证，详见 [`docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md`](docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md)。
 - [ ] **后置摄像头连续自动对焦（CAF）**：目前可通过「相机助手」顶栏/浮窗手动调节 `fp5510` 焦距（四档预设 + `0..1023` 滑块），后续计划与 libcamera 3A 联动完善自动对焦。
 - [x] **微信/第三方应用麦克风格式兼容**：已完成 UCM2 `MultiMedia3 Mixer QUAT_MI2S_TX` + `52-dbr-mic-s16.conf` 48 kHz `S16LE` 调优，人声录音与通话恢复正常。
 - [x] **SLPI 自动旋转、自动亮度、指关节双击截屏与顶栏硬件监控**：已完成全链路适配与桌面体验打磨。

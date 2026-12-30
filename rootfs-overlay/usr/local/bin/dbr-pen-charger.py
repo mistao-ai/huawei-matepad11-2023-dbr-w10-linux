@@ -27,6 +27,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 I2C_BUS = "/dev/i2c-3"
@@ -328,6 +329,9 @@ class PenChargerDaemon:
     def __init__(self):
         self.cps = CPS8601()
         self.running = True
+        self.sleeping = threading.Event()
+        self.sleep_quiesced = threading.Event()
+        self.sleep_quiesced.set()
         self.state = "IDLE"
         self.full_until = 0.0
         self.waiting_detach = False
@@ -335,6 +339,9 @@ class PenChargerDaemon:
         self.attach_seq = 0
         self.full_seq = 0
         self.bt_mac = None
+        self._inhibit_fd = None
+        self._inhibit_lock = threading.Lock()
+        self._sleep_loop = None
         # Restore previous monotonic seqs across daemon restarts so UI never misses next attach
         try:
             with open(STATUS_PATH, "r") as f:
@@ -346,8 +353,107 @@ class PenChargerDaemon:
         except Exception:
             pass
 
+    def _start_sleep_inhibitor(self):
+        """Hold a systemd-logind delay sleep inhibitor so CPS8601 Qi TX & 5V Boost
+        ALWAYS stop cleanly before s2idle freezes userspace."""
+        def worker():
+            try:
+                import gi
+                gi.require_version("Gio", "2.0")
+                from gi.repository import Gio, GLib
+            except Exception as e:
+                log.warning("PrepareForSleep inhibitor unavailable: %s", e)
+                return
+
+            try:
+                bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            except Exception as e:
+                log.warning("System D-Bus connect failed: %s", e)
+                return
+
+            def take_inhibit():
+                with self._inhibit_lock:
+                    if self._inhibit_fd is not None:
+                        return
+                    try:
+                        res, fd_list = bus.call_with_unix_fd_list_sync(
+                            "org.freedesktop.login1",
+                            "/org/freedesktop/login1",
+                            "org.freedesktop.login1.Manager",
+                            "Inhibit",
+                            GLib.Variant("(ssss)", (
+                                "sleep",
+                                "dbr-pen-charger",
+                                "Cut CPS8601 Qi TX & 5V boost before sleep",
+                                "delay",
+                            )),
+                            GLib.VariantType.new("(h)"),
+                            Gio.DBusCallFlags.NONE,
+                            3000,
+                            None,
+                            None,
+                        )
+                        idx = res.unpack()[0]
+                        self._inhibit_fd = fd_list.steal_fds()[idx]
+                        log.info("Acquired logind sleep delay inhibitor (fd=%d)", self._inhibit_fd)
+                    except Exception as e:
+                        log.warning("Failed to acquire sleep inhibitor: %s", e)
+
+            def release_inhibit():
+                with self._inhibit_lock:
+                    if self._inhibit_fd is not None:
+                        try:
+                            os.close(self._inhibit_fd)
+                        except OSError:
+                            pass
+                        log.info("Released logind sleep delay inhibitor")
+                        self._inhibit_fd = None
+
+            def on_prepare_for_sleep(_conn, _sender, _path, _iface, _sig, params):
+                going_to_sleep = bool(params.unpack()[0])
+                if going_to_sleep:
+                    log.info("PrepareForSleep(true): quiescing CPS8601 TX & 5V boost...")
+                    self.sleeping.set()
+                    if not self.sleep_quiesced.wait(timeout=3.5):
+                        log.warning("Quiesce wait timed out; forcing CPS8601 power_off")
+                        try:
+                            self.cps.stop_tx()
+                            self.cps.power_off()
+                        except Exception:
+                            pass
+                    release_inhibit()
+                else:
+                    log.info("PrepareForSleep(false): resuming pen charger after wake")
+                    self.sleeping.clear()
+                    take_inhibit()
+
+            bus.signal_subscribe(
+                "org.freedesktop.login1",
+                "org.freedesktop.login1.Manager",
+                "PrepareForSleep",
+                "/org/freedesktop/login1",
+                None,
+                Gio.DBusSignalFlags.NONE,
+                on_prepare_for_sleep,
+            )
+            take_inhibit()
+            loop = GLib.MainLoop()
+            self._sleep_loop = loop
+            try:
+                loop.run()
+            finally:
+                release_inhibit()
+
+        t = threading.Thread(target=worker, name="logind-sleep-guard", daemon=True)
+        t.start()
+
     def stop(self, *_):
         self.running = False
+        if self._sleep_loop is not None:
+            try:
+                self._sleep_loop.quit()
+            except Exception:
+                pass
 
     def handle_ask(self, pkt):
         hdr, cmd = pkt[0], pkt[1]
@@ -409,7 +515,7 @@ class PenChargerDaemon:
             # if a pen is present, it wakes I2C automatically and sets IRQ_Q_ONLINE (0x0200).
             time.sleep(0.16)
             t_end = time.monotonic() + 0.30
-            while time.monotonic() < t_end and self.running:
+            while time.monotonic() < t_end and self.running and not self.sleeping.is_set():
                 try:
                     irq = self.cps.rd16(REG_TX_IRQ)
                     if irq & IRQ_Q_ONLINE:
@@ -468,7 +574,7 @@ class PenChargerDaemon:
                     updated=int(time.time()),
                 )
 
-            while self.running:
+            while self.running and not self.sleeping.is_set():
                 now = time.monotonic()
                 irq = self.cps.rd16(REG_TX_IRQ)
                 if irq:
@@ -602,14 +708,27 @@ class PenChargerDaemon:
     def run(self):
         signal.signal(signal.SIGINT, self.stop)
         signal.signal(signal.SIGTERM, self.stop)
-        log.info("DBR-W10 CPS8601 Pen Wireless Charger started")
+        self._start_sleep_inhibitor()
+        log.info("DBR-W10 CPS8601 Pen Wireless Charger v2 started (PrepareForSleep guard enabled)")
         write_status(state="IDLE", pen_attached=0, attach_seq=self.attach_seq, full_seq=self.full_seq, updated=int(time.time()))
 
         try:
             while self.running:
-                attached = self.probe_pen_attached()
-                if not attached:
+                if self.sleeping.is_set():
+                    self.cps.stop_tx()
                     self.cps.power_off()
+                    self.sleep_quiesced.set()
+                    while self.running and self.sleeping.is_set():
+                        time.sleep(0.1)
+                    continue
+
+                self.sleep_quiesced.clear()
+                attached = self.probe_pen_attached()
+                if not attached or self.sleeping.is_set():
+                    self.cps.power_off()
+                    self.sleep_quiesced.set()
+                    if self.sleeping.is_set():
+                        continue
                     if self.waiting_detach:
                         log.info("Pen detached after full charge, re-arming")
                         self.waiting_detach = False
@@ -629,6 +748,7 @@ class PenChargerDaemon:
                 # Pen is attached!
                 if self.waiting_detach and time.monotonic() < self.full_until:
                     self.cps.power_off()
+                    self.sleep_quiesced.set()
                     write_status(
                         state="FULL",
                         pen_attached=1,
@@ -644,6 +764,7 @@ class PenChargerDaemon:
                 self.waiting_detach = False
                 log.info("Q-detect: M-Pencil attached! Starting wireless charge...")
                 reason = self.run_charge_session()
+                self.sleep_quiesced.set()
                 log.info("Charge session ended: %s", reason)
                 if reason == "REMOVED":
                     self.pen_was_detached = True
@@ -675,7 +796,7 @@ class PenChargerDaemon:
 
     def _sleep_interruptible(self, seconds):
         end = time.monotonic() + seconds
-        while self.running and time.monotonic() < end:
+        while self.running and not self.sleeping.is_set() and time.monotonic() < end:
             time.sleep(min(0.25, max(0.0, end - time.monotonic())))
 
 

@@ -1,0 +1,101 @@
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -1737,6 +1737,32 @@
+ 	return ret;
+ }
+ 
++static struct pci_dev *qcom_pcie_get_root_port(struct qcom_pcie *pcie)
++{
++	struct pci_bus *bus = pcie->pci->pp.bridge ? pcie->pci->pp.bridge->bus : NULL;
++
++	if (!bus)
++		return NULL;
++
++	return list_first_entry_or_null(&bus->devices, struct pci_dev, bus_list);
++}
++
++static bool qcom_pcie_has_active_ep(struct qcom_pcie *pcie)
++{
++	struct pci_dev *rp = qcom_pcie_get_root_port(pcie);
++	struct pci_dev *ep;
++
++	if (!rp || !rp->subordinate)
++		return false;
++
++	list_for_each_entry(ep, &rp->subordinate->devices, bus_list) {
++		if (ep->driver)
++			return true;
++	}
++
++	return false;
++}
++
+ static int qcom_pcie_suspend_noirq(struct device *dev)
+ {
+ 	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+@@ -1758,22 +1784,21 @@
+ 
+ 	/*
+ 	 * Turn OFF the resources only for controllers without active PCIe
+-	 * devices. For controllers with active devices, the resources are kept
+-	 * ON and the link is expected to be in L0/L1 (sub)states.
+-	 *
+-	 * Turning OFF the resources for controllers with active PCIe devices
+-	 * will trigger access violation during the end of the suspend cycle,
+-	 * as kernel tries to access the PCIe devices config space for masking
+-	 * MSIs.
+-	 *
+-	 * Also, it is not desirable to put the link into L2/L3 state as that
+-	 * implies VDD supply will be removed and the devices may go into
+-	 * powerdown state. This will affect the lifetime of the storage devices
+-	 * like NVMe.
++	 * endpoint drivers (or when link is already down). For controllers with
++	 * bound active endpoint drivers, keep resources ON to avoid MSI masking
++	 * config-space access violations.
+ 	 */
+-	if (!dw_pcie_link_up(pcie->pci)) {
++	if (!dw_pcie_link_up(pcie->pci) || !qcom_pcie_has_active_ep(pcie)) {
++		struct pci_dev *rp = qcom_pcie_get_root_port(pcie);
++
++		dev_info(dev, "phase3c: deinit PCIe host for s2idle (link=%d active_ep=%d)\n",
++			 dw_pcie_link_up(pcie->pci), qcom_pcie_has_active_ep(pcie));
++		if (rp)
++			pci_save_state(rp);
+ 		qcom_pcie_host_deinit(&pcie->pci->pp);
+ 		pcie->suspended = true;
++		if (pcie->icc_mem)
++			icc_set_bw(pcie->icc_mem, 0, 0);
+ 	}
+ 
+ 	/*
+@@ -1807,14 +1832,29 @@
+ 	}
+ 
+ 	if (pcie->suspended) {
++		struct pci_dev *rp = qcom_pcie_get_root_port(pcie);
++
+ 		ret = qcom_pcie_host_init(&pcie->pci->pp);
+ 		if (ret)
+ 			return ret;
+ 
++		dw_pcie_setup_rc(&pcie->pci->pp);
++		if (rp) {
++			pci_restore_state(rp);
++			pcie_capability_clear_word(rp, PCI_EXP_LNKCTL,
++						   PCI_EXP_LNKCTL_ASPMC);
++		}
++		qcom_pcie_start_link(pcie->pci);
++		dev_info(dev, "phase3c: reinit PCIe host + RP restored + LTSSM started\n");
++
+ 		pcie->suspended = false;
+ 	}
+ 
+-	qcom_pcie_icc_opp_update(pcie);
++	if (dw_pcie_link_up(pcie->pci)) {
++		qcom_pcie_icc_opp_update(pcie);
++	} else if (pcie->icc_mem) {
++		icc_set_bw(pcie->icc_mem, 0, QCOM_PCIE_LINK_SPEED_TO_BW(2));
++	}
+ 
+ 	return 0;
+ }

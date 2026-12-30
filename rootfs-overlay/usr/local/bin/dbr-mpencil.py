@@ -37,6 +37,8 @@ UUID_VENDOR_KEEPALIVE_PREFIX = "0000fe42"
 PROC_CMD = "/proc/dbr_pen_cmd"
 PROC_FRAME = "/proc/dbr_pen_frame"
 BL_POWER_PATH = "/sys/class/backlight/rt4539-backlight/bl_power"
+CHARGER_STATUS_PATH = "/run/dbr-pen-charger/status"
+RECONNECT_BACKOFF_SECS = (1.5, 4.0, 10.0, 20.0)
 
 
 def is_screen_off():
@@ -45,6 +47,17 @@ def is_screen_off():
             return int(f.read().strip()) != 0
     except OSError:
         return False
+
+
+def read_charger_attach_seq():
+    try:
+        with open(CHARGER_STATUS_PATH, "r") as f:
+            for line in f:
+                if line.startswith("attach_seq="):
+                    return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
 
 # Native portrait screen space (1600x2560) x10 sub-pixel
 # (GNOME Mutter rotates both ILITEK_TDDI and uinput ID_INPUT_TABLET by DSI-1's 90° CCW orientation)
@@ -344,6 +357,9 @@ class MPencilDaemon:
         self.stylus = UInputStylus()
 
         self.bt_connected = False
+        self.system_sleeping = False
+        self._pre_sleep_cb = None
+        self._post_wake_cb = None
         self.pen_in_prox = False
         self.active_tool = BTN_TOOL_PEN
         self.eraser_mode = False
@@ -444,7 +460,7 @@ class MPencilDaemon:
             om = dbus.Interface(bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
             objects = om.GetManagedObjects()
         except dbus.DBusException:
-            return None, False, False, set(), set()
+            return None, False, False, False, set(), set()
 
         override_mac = ENV_PEN_MAC.upper().replace("-", ":") if ENV_PEN_MAC else ""
         candidates = []
@@ -456,6 +472,7 @@ class MPencilDaemon:
             name = str(dev.get("Name", "") or dev.get("Alias", "")).lower()
             modalias = str(dev.get("Modalias", "")).lower()
             uuids = [str(u).lower() for u in dev.get("UUIDs", [])]
+            paired = bool(dev.get("Paired", False))
             connected = bool(dev.get("Connected", False))
             resolved = bool(dev.get("ServicesResolved", False))
 
@@ -468,15 +485,15 @@ class MPencilDaemon:
                     or ("m-pencil" in name)
                 )
             if matched:
-                # Prefer connected & resolved devices
-                score = (2 if connected else 0) + (1 if resolved else 0)
-                candidates.append((score, str(path), connected, resolved))
+                # Prefer connected, then paired, then resolved devices
+                score = (4 if connected else 0) + (2 if paired else 0) + (1 if resolved else 0)
+                candidates.append((score, str(path), paired, connected, resolved))
 
         if not candidates:
-            return None, False, False, set(), set()
+            return None, False, False, False, set(), set()
 
         candidates.sort(key=lambda x: x[0], reverse=True)
-        _, dev_path, connected, resolved = candidates[0]
+        _, dev_path, paired, connected, resolved = candidates[0]
 
         hid_services = set()
         vendor_services = set()
@@ -512,41 +529,241 @@ class MPencilDaemon:
             elif cuuid.startswith(UUID_VENDOR_KEEPALIVE_PREFIX) and (not vendor_services or svc_path in vendor_services):
                 keepalive_chars.add(cpath)
 
-        return dev_path, connected, resolved, hid_report_chars, keepalive_chars
+        return dev_path, paired, connected, resolved, hid_report_chars, keepalive_chars
 
     def ble_worker(self):
         DBusGMainLoop(set_as_default=True)
         bus = dbus.SystemBus()
         subscribed = set()
         active_dev_path = [None]
+        active_dev_paired = [False]
         hid_report_paths = [set()]
 
         poll_tick = [0]
+        inhibit_fd = [None]
+        reconnect_timer_id = [0]
+        reconnect_idx = [0]
+        connect_in_flight = [False]
+        pending_wake_reconnect = [False]
+        wake_grace_until = [0.0]
+        last_screen_off = [is_screen_off()]
+        last_attach_seq = [read_charger_attach_seq()]
+
+        def acquire_sleep_inhibitor():
+            if inhibit_fd[0] is not None:
+                return
+            try:
+                mgr = dbus.Interface(
+                    bus.get_object("org.freedesktop.login1", "/org/freedesktop/login1"),
+                    "org.freedesktop.login1.Manager",
+                )
+                fd_obj = mgr.Inhibit(
+                    "sleep",
+                    "dbr-mpencil",
+                    "Graceful M-Pencil BLE disconnect before suspend",
+                    "delay",
+                )
+                inhibit_fd[0] = fd_obj.take()
+            except Exception as e:
+                log("sleep inhibitor unavailable: %s" % e)
+
+        def release_sleep_inhibitor():
+            fd = inhibit_fd[0]
+            inhibit_fd[0] = None
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        def cancel_reconnect():
+            if reconnect_timer_id[0]:
+                GLib.source_remove(reconnect_timer_id[0])
+                reconnect_timer_id[0] = 0
+
+        def schedule_reconnect(reason, reset_backoff=False):
+            if self.stop_evt.is_set() or self.system_sleeping or self.bt_connected:
+                return
+            if reset_backoff:
+                reconnect_idx[0] = 0
+            if reconnect_idx[0] >= len(RECONNECT_BACKOFF_SECS):
+                return
+            cancel_reconnect()
+            delay_s = RECONNECT_BACKOFF_SECS[reconnect_idx[0]]
+            reconnect_timer_id[0] = GLib.timeout_add(
+                int(delay_s * 1000),
+                attempt_reconnect,
+                reason,
+            )
+
+        def attempt_reconnect(reason):
+            reconnect_timer_id[0] = 0
+            if self.stop_evt.is_set() or self.system_sleeping or self.bt_connected:
+                return False
+            if is_screen_off():
+                pending_wake_reconnect[0] = True
+                return False
+            if connect_in_flight[0]:
+                return False
+
+            dev_path, paired, conn, _resolved, _hc, _kc = self._discover_pen_bluez(bus)
+            if dev_path:
+                active_dev_path[0] = dev_path
+                active_dev_paired[0] = paired
+            if not dev_path or not paired:
+                return False
+            if conn:
+                try_subscribe(force=True)
+                return False
+
+            attempt_no = reconnect_idx[0] + 1
+            reconnect_idx[0] = attempt_no
+            connect_in_flight[0] = True
+            log("auto-reconnect attempt %d/%d (%s): %s" % (
+                attempt_no, len(RECONNECT_BACKOFF_SECS), reason, dev_path.rsplit("/", 1)[-1]
+            ))
+
+            def on_conn_ok():
+                connect_in_flight[0] = False
+                reconnect_idx[0] = 0
+                pending_wake_reconnect[0] = False
+                log("auto-reconnect succeeded (%s)" % reason)
+                try_subscribe(force=True)
+
+            def on_conn_err(err):
+                connect_in_flight[0] = False
+                err_s = str(err)
+                if "AlreadyConnected" in err_s:
+                    reconnect_idx[0] = 0
+                    try_subscribe(force=True)
+                    return
+                if "InProgress" in err_s:
+                    # BlueZ already has an active LE connect attempt in flight; wait politely
+                    log("auto-reconnect already in progress (%s), backing off" % reason)
+                    if (
+                        not self.bt_connected
+                        and not self.system_sleeping
+                        and not is_screen_off()
+                        and reconnect_idx[0] < len(RECONNECT_BACKOFF_SECS)
+                    ):
+                        reconnect_timer_id[0] = GLib.timeout_add(
+                            12000,
+                            attempt_reconnect,
+                            reason,
+                        )
+                    return
+                log("auto-reconnect failed (%s): %s" % (reason, err_s))
+                if not self.bt_connected and not self.system_sleeping and not is_screen_off():
+                    schedule_reconnect(reason, reset_backoff=False)
+
+            try:
+                dev = dbus.Interface(bus.get_object("org.bluez", dev_path), "org.bluez.Device1")
+                dev.Connect(
+                    reply_handler=on_conn_ok,
+                    error_handler=on_conn_err,
+                    timeout=10.0,
+                )
+            except dbus.DBusException as e:
+                connect_in_flight[0] = False
+                log("auto-reconnect D-Bus error (%s): %s" % (reason, e))
+                schedule_reconnect(reason, reset_backoff=False)
+            return False
+
+        def handle_pre_sleep(source):
+            self.system_sleeping = True
+            cancel_reconnect()
+            pending_wake_reconnect[0] = False
+            wake_grace_until[0] = 0.0
+            with self.state_lock:
+                self._emit_leave_locked()
+
+            dev_path = active_dev_path[0]
+            if self.bt_connected and dev_path:
+                send_ilitek_cmd("a6 00")
+                try:
+                    dev = dbus.Interface(bus.get_object("org.bluez", dev_path), "org.bluez.Device1")
+                    dev.Disconnect(timeout=3.5)
+                    log("pre-sleep (%s): disconnected M-Pencil cleanly" % source)
+                except dbus.DBusException as e:
+                    log("pre-sleep (%s): M-Pencil disconnect skipped/err: %s" % (source, e))
+                self.bt_connected = False
+                subscribed.clear()
+            else:
+                log("pre-sleep (%s): M-Pencil already disconnected" % source)
+            if source == "PrepareForSleep":
+                release_sleep_inhibitor()
+            return False
+
+        def handle_post_wake(source):
+            self.system_sleeping = False
+            acquire_sleep_inhibitor()
+            wake_grace_until[0] = time.monotonic() + 8.0
+            if is_screen_off():
+                pending_wake_reconnect[0] = True
+                log("post-wake (%s): screen still off, deferring reconnect" % source)
+                return False
+            pending_wake_reconnect[0] = False
+            was_conn = self.bt_connected
+            try_subscribe(force=True)
+            if not self.bt_connected:
+                log("post-wake (%s): scheduling M-Pencil auto-reconnect" % source)
+                schedule_reconnect(source, reset_backoff=True)
+            elif was_conn:
+                # Only re-arm ILITEK if already connected (try_subscribe already sent a6 01 on new conn)
+                send_ilitek_cmd("a6 01")
+            return False
+
+        def on_prepare_for_sleep(sleeping):
+            if bool(sleeping):
+                handle_pre_sleep("PrepareForSleep")
+            else:
+                handle_post_wake("PrepareForSleep")
 
         def try_subscribe(force=False):
             nonlocal subscribed
             poll_tick[0] += 1
+            cur_screen_off = is_screen_off()
+            woke_screen = last_screen_off[0] and (not cur_screen_off)
+            last_screen_off[0] = cur_screen_off
+
+            cur_attach_seq = read_charger_attach_seq()
+            attach_changed = bool(cur_attach_seq) and (cur_attach_seq != last_attach_seq[0])
+            if cur_attach_seq:
+                last_attach_seq[0] = cur_attach_seq
+
+            if woke_screen and not self.system_sleeping:
+                force = True
+
             if not force:
-                if is_screen_off():
+                if cur_screen_off or self.system_sleeping:
                     return not self.stop_evt.is_set()
+                if attach_changed and not self.bt_connected:
+                    schedule_reconnect("charger-attach", reset_backoff=True)
                 if self.bt_connected and subscribed and (poll_tick[0] % 4 != 0):
                     return not self.stop_evt.is_set()
-            dev_path, conn, resolved, hid_chars, ka_chars = self._discover_pen_bluez(bus)
+
+            dev_path, paired, conn, resolved, hid_chars, ka_chars = self._discover_pen_bluez(bus)
 
             if dev_path != active_dev_path[0]:
                 if dev_path:
-                    log("discovered M-Pencil device: %s" % dev_path)
+                    log("discovered M-Pencil device: %s (paired=%s)" % (dev_path, paired))
                 active_dev_path[0] = dev_path
                 subscribed.clear()
+            active_dev_paired[0] = paired
 
             if hid_chars:
                 hid_report_paths[0] = set(hid_chars)
 
             was_conn = self.bt_connected
             self.bt_connected = bool(conn)
+            sent_a6_now = False
             if conn and not was_conn:
+                cancel_reconnect()
+                reconnect_idx[0] = 0
+                pending_wake_reconnect[0] = False
                 log("M-Pencil connected (%s)" % dev_path)
                 send_ilitek_cmd("a6 01")
+                sent_a6_now = True
             elif not conn and was_conn:
                 log("M-Pencil disconnected")
                 subscribed.clear()
@@ -555,6 +772,7 @@ class MPencilDaemon:
                 send_ilitek_cmd("a6 00")
 
             if conn and resolved:
+                newly_notifying = False
                 for p in sorted(hid_chars | ka_chars):
                     try:
                         obj = bus.get_object("org.bluez", p)
@@ -563,12 +781,24 @@ class MPencilDaemon:
                         if not is_notifying:
                             dbus.Interface(obj, "org.bluez.GattCharacteristic1").StartNotify()
                             log("BLE notify %s: %s" % ("restored" if p in subscribed else "active", p.rsplit("/", 1)[-1]))
+                            newly_notifying = True
                         elif p not in subscribed:
                             log("BLE notify active: %s" % p.rsplit("/", 1)[-1])
+                            newly_notifying = True
                         subscribed.add(p)
                     except dbus.DBusException as e:
                         subscribed.discard(p)
                         log("BLE notify retry %s: %s" % (p.rsplit("/", 1)[-1], e))
+                if (newly_notifying or woke_screen) and not sent_a6_now:
+                    send_ilitek_cmd("a6 01")
+            elif (not conn) and paired and (not cur_screen_off) and (not self.system_sleeping):
+                if woke_screen or pending_wake_reconnect[0]:
+                    pending_wake_reconnect[0] = False
+                    schedule_reconnect("screen-wake", reset_backoff=True)
+                elif was_conn and time.monotonic() <= wake_grace_until[0]:
+                    schedule_reconnect("post-wake-disconnect", reset_backoff=True)
+                elif attach_changed:
+                    schedule_reconnect("charger-attach", reset_backoff=True)
             return not self.stop_evt.is_set()
 
         def on_props(iface, changed, inv, path=None):
@@ -583,12 +813,28 @@ class MPencilDaemon:
             signal_name="PropertiesChanged",
             path_keyword="path",
         )
+        bus.add_signal_receiver(
+            on_prepare_for_sleep,
+            dbus_interface="org.freedesktop.login1.Manager",
+            signal_name="PrepareForSleep",
+        )
 
+        self._pre_sleep_cb = lambda: GLib.idle_add(handle_pre_sleep, "SIGUSR1")
+        self._post_wake_cb = lambda: GLib.idle_add(handle_post_wake, "SIGUSR2")
+
+        acquire_sleep_inhibitor()
         try_subscribe(force=True)
+        if active_dev_paired[0] and (not self.bt_connected) and (not is_screen_off()):
+            schedule_reconnect("startup", reset_backoff=True)
+
         loop = GLib.MainLoop()
         GLib.timeout_add(2000, try_subscribe)
         GLib.timeout_add(1000, lambda: (loop.quit(), False)[1] if self.stop_evt.is_set() else True)
-        loop.run()
+        try:
+            loop.run()
+        finally:
+            cancel_reconnect()
+            release_sleep_inhibitor()
 
     def spi_worker(self):
         last_cnt = -1
@@ -632,7 +878,7 @@ class MPencilDaemon:
                 if now_chk - last_bl_chk >= 0.25:
                     last_bl_chk = now_chk
                     screen_off = is_screen_off()
-                if screen_off:
+                if screen_off or self.system_sleeping:
                     was_screen_off = True
                     if self.pen_in_prox:
                         with self.state_lock:
@@ -818,6 +1064,8 @@ class MPencilDaemon:
         watcher_code = (
             "import ctypes, signal, sys\n"
             "from gi.repository import Gio, GLib\n"
+            "signal.signal(signal.SIGUSR1, signal.SIG_IGN)\n"
+            "signal.signal(signal.SIGUSR2, signal.SIG_IGN)\n"
             "try:\n"
             "    ctypes.CDLL('libc.so.6').prctl(1, signal.SIGTERM)\n"
             "except Exception:\n"
@@ -956,8 +1204,20 @@ def main():
     def _sig(_s, _f):
         d.stop_evt.set()
 
+    def _sig_usr1(_s, _f):
+        cb = d._pre_sleep_cb
+        if cb is not None:
+            cb()
+
+    def _sig_usr2(_s, _f):
+        cb = d._post_wake_cb
+        if cb is not None:
+            cb()
+
     signal.signal(signal.SIGINT, _sig)
     signal.signal(signal.SIGTERM, _sig)
+    signal.signal(signal.SIGUSR1, _sig_usr1)
+    signal.signal(signal.SIGUSR2, _sig_usr2)
     d.run()
 
 

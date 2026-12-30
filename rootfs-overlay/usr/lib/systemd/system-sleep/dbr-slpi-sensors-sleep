@@ -1,0 +1,17 @@
+#!/bin/sh
+# Pause dbr-knuckle-screenshot (400 Hz SLPI QRTR stream) synchronously before
+# s2idle freezes userspace, so SLPI enters 100% deep sleep during standby.
+case "$1" in
+  pre)
+    if systemctl is-active --quiet dbr-knuckle-screenshot.service; then
+      systemctl kill -s USR1 dbr-knuckle-screenshot.service 2>/dev/null || true
+      sleep 0.15
+    fi
+    ;;
+  post)
+    if systemctl is-active --quiet dbr-knuckle-screenshot.service; then
+      systemctl kill -s USR2 dbr-knuckle-screenshot.service 2>/dev/null || true
+    fi
+    ;;
+esac
+exit 0

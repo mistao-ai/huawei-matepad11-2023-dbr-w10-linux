@@ -1,0 +1,44 @@
+#!/bin/sh
+# Ensure USB gadget UDC is unbound and dwc3/HS-PHY runtime-suspend before s2idle
+# whenever no PC USB data link is active (udc state != configured).
+GADGET_UDC="/sys/kernel/config/usb_gadget/g1/UDC"
+UDC_STATE="/sys/class/udc/a600000.usb/state"
+USB_ROLE="/sys/class/usb_role/a600000.usb-role-switch/role"
+SAVED="/run/dbr-sleep-saved-udc"
+DEVS="
+/sys/devices/platform/soc@0/88e3000.phy
+/sys/devices/platform/soc@0/a6f8800.usb/a600000.usb
+/sys/devices/platform/soc@0/a6f8800.usb
+"
+
+case "$1" in
+  pre)
+    st="$(cat "$UDC_STATE" 2>/dev/null || true)"
+    if [ "$st" != "configured" ]; then
+      cur="$(cat "$GADGET_UDC" 2>/dev/null || true)"
+      if [ -n "$cur" ] && [ -w "$GADGET_UDC" ]; then
+        printf '%s\n' "$cur" > "$SAVED" 2>/dev/null || true
+        printf '\n' > "$GADGET_UDC" 2>/dev/null || true
+      fi
+      for d in $DEVS; do
+        [ -w "$d/power/autosuspend_delay_ms" ] && echo 200 > "$d/power/autosuspend_delay_ms" 2>/dev/null || true
+        [ -w "$d/power/control" ] && echo auto > "$d/power/control" 2>/dev/null || true
+      done
+    fi
+    ;;
+  post)
+    for d in $DEVS; do
+      [ -w "$d/power/control" ] && echo on > "$d/power/control" 2>/dev/null || true
+    done
+    if [ -f "$SAVED" ]; then
+      saved="$(cat "$SAVED" 2>/dev/null || true)"
+      cur="$(cat "$GADGET_UDC" 2>/dev/null || true)"
+      role="$(cat "$USB_ROLE" 2>/dev/null || true)"
+      if [ -n "$saved" ] && [ -z "$cur" ] && [ "$role" != "host" ] && [ -w "$GADGET_UDC" ]; then
+        printf '%s\n' "$saved" > "$GADGET_UDC" 2>/dev/null || true
+      fi
+      rm -f "$SAVED"
+    fi
+    ;;
+esac
+exit 0

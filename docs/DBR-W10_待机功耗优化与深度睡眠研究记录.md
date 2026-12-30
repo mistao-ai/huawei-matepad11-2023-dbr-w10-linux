@@ -1,9 +1,9 @@
 # 华为 MatePad 11 2023（DBR-W10）待机功耗优化与深度睡眠研究记录
 
-> 本文记录 DBR-W10（高通 SM8250 + 主线 Linux `6.12.0` + Ubuntu `26.04.1 LTS`）从原版假息屏 **`-2.92 W`** 逐步推进至：
-> - **阶段 1 + 阶段 1.5（软件与 Runtime PM 优化）**：息屏待机降至 **`-1.916 W`（稳态 `-1.823 W`）**，降幅 `34.4%–37.6%`；
-> - **阶段 2d（双 DSI + DPU 真 DPMS 断电与零花屏亮屏攻克，已完成实机验收）**：息屏待机进一步压低至 **均值 `-0.877 W` / 底噪 `-0.748 W`**，相比原版累计**净降 `70.0%–74.4%`**，连续 7/7 手动锁屏 DPMS 开关循环 **0 花屏、0 半屏黑、0 红闪、触摸与手写笔秒恢复**；
-> - 以及面向 **阶段 3（`pm_test` 分级演练 → 真 `s2idle` + SM8250 `AOSD`/`CXSD` 深度睡眠）** 的路线图。
+> 本文记录 DBR-W10（高通 SM8250 + 主线 Linux `6.12.0` + Ubuntu `26.04.1 LTS`）从原版高耗电假息屏逐步推进至真 `s2idle` 深度睡眠的完整实测闭环：
+> - **阶段 1 + 阶段 1.5（软件与 Runtime PM 优化）**：息屏待机从 `-2.92 W`（早先峰值 `~5.3 W`）降至 **`-1.916 W`（稳态 `-1.823 W`）**；
+> - **阶段 2d（双 DSI + DPU 真 DPMS 断电与零花屏亮屏）**：息屏待机压低至 **均值 `-0.877 W` / 底噪 `-0.748 W`**，连续 7/7 手动锁屏 DPMS 开关 0 花屏 / 0 半屏黑 / 0 红闪；
+> - **阶段 3（3a / 3b / 3c / 3d / 3e 真 `s2idle` + `bi_tcxo=0` 全链路落地，已完成实机验收）**：打通 8 个主线 6.12 休眠补丁（`0008..0015`）+ 5 个休眠钩子 + 全守护进程 `PrepareForSleep` 延迟休眠锁，彻底清零 `bi_tcxo`（`xo.lvl=0`）与全部 HLOS RPMh 投票，实测不插电纯 `s2idle` 待机功耗降至 **`~0.315 W`（`-80.6 ~ -81.1 mA` @ `3.89–3.94 V`，相比最初 `5.3 W` 降耗 16.7 倍，7250 mAh 电池理论纯待机约 3.75 天）**，并完成了 `APPS_RSC` / `DDR_STATS` / `cmd-db` 硅片级投票闭环验证。
 
 ---
 
@@ -75,17 +75,17 @@ DBR-W10（高通 SM8250）主线 Linux `6.12.0` 原本出于稳定性考量全�
 
 > **测量踩坑提醒（给后续开发者与 AI 助手）**：测试息屏待机功耗前务必检查 `/run/dbr-pen-charger/status`！若磁吸 M-Pencil 恰好处于无线充电状态（`CPS8601` 升压输出 `1.3–2.2 W`，折合电池端约 `1.5 W`），会导致整机息屏读数虚高约 `1.5 W` 且 `98c000.i2c` 出现 `65 次/秒` 中断。确认 `state=FULL` 或 `IDLE`（未充电）后再采样方可得到准确的平板自身功耗。
 
-### 全阶段不插电息屏待机功耗对比（同口径 `dby-fg`、`online=0`）
+### 全阶段不插电息屏待机功耗对比（同口径 `dby-fg`、`online=0`、无磁吸笔无线充）
 
-| 指标 | 优化前基线（假息屏） | 阶段 1.5（软件 + `camss` PM） | **阶段 2d（真 DPMS 断电，当前实机）** | 相对原版变化 |
+| 指标 | 优化前基线（假息屏） | 阶段 1.5（软件 + `camss` PM） | 阶段 2d（真 DPMS 断电） | **阶段 3c（真 `s2idle` + `bi_tcxo=0`，当前实机）** |
 | :--- | :---: | :---: | :---: | :---: |
-| **息屏待机功耗（`dby-fg`）** | `-2.92 W`（`2.54 ~ 5.83 W`） | `-1.916 W`（稳态 `-1.823 W`） | **均值 `-0.877 W` / 底噪 `-0.748 W`** | **净降 `70.0% ~ 74.4%`** |
-| **屏幕双 DSI + `ILITEK_TDDI`** | 120 Hz 常亮，`240 次/秒` SPI 中断 | 120 Hz 常亮，`240 次/秒` SPI 中断 | **真 DPMS 断电 + `drm_panel_follower` 静默** | 削去最大硬件耗电大头（`-1.0+ W`） |
-| **亮屏稳定性（手动锁屏复测）** | 假息屏仅关背光 | 假息屏仅关背光 | **7/7 轮 0 花屏 / 0 半屏黑 / 0 红闪** | 触摸、M-Pencil、前/后摄 0 回归 |
-| **相机 ISP (`ac6a000.camss` + `cci0/1`)** | `100%` 活跃 | `100.0%` `suspended` | **`100.0%` `suspended`** | 释放 `titan_top_gdsc` / MNOC |
-| **USB 控制器 & HS-PHY (`dwc3`)** | `0%` 休眠，`230.0 次/秒` | `100.0%` `suspended`，`0.0/s` | **`100.0%` `suspended`，`0.0/s`** | 彻底静音 |
-| **Adreno 650 GPU** (`3d00000.gpu`) | ~`3%` 休眠 | `97.6%` `suspended` | **`97%+` `suspended`** | 消除持续唤醒 |
-| **CPU `rail-power-collapse` (`state1`)** | 8 核全 **`0%`** | `c4..c7 > 92%` | **全核可进深度空闲** | 为阶段 3 `s2idle` 打通地基 |
+| **息屏待机功耗（`dby-fg`）** | `-2.92 W`（早先峰值 `~5.3 W`） | `-1.916 W`（稳态 `-1.823 W`） | `-0.877 W`（底噪 `-0.748 W`） | **`~-0.315 W`（`-80.6 ~ -81.1 mA`）** |
+| **理论纯待机续航（7250 mAh）** | ~5 ~ 9 小时 | ~14 ~ 15 小时 | ~30 ~ 36 小时 | **~90 小时（~3.75 天，较 5.3 W 降耗 16.7×）** |
+| **屏幕双 DSI + `ILITEK_TDDI`** | 120 Hz 常亮，`240 次/秒` 中断 | 120 Hz 常亮，`240 次/秒` 中断 | 真 DPMS 断电 + 静默 | **真 `s2idle` + `drm_panel_follower` 断电** |
+| **ADSP / SLPI DSP 睡眠** | 活跃 | 活跃 | 活跃 | **`ADSP` 100% 休眠 + `SLPI` 100% 休眠（0 崩溃）** |
+| **时钟与电源域（`bi_tcxo` / `cx/mx/mmcx`）** | 全亮 | 全亮 | `mdss` 下电 | **`bi_tcxo en=0 prep=0`，`xo/cx/mx/mmcx = 0`，14/14 genpd OFF** |
+| **USB (`dwc3`) / UFS / PCIe Wi-Fi** | USB 风暴 `230/s` | USB `100%` 挂起 | USB `100%` 挂起 | **USB PHY 断时钟 + UFS `spm_lvl=5` + PCIe `deinit→reinit`（100 ms 恢复）** |
+| **CPU 核与群集状态** | `state1=0%` | `c4..c7 > 92%` | 全核深度空闲 | **全 8 核冻结 + `CLUSTER_SLEEP_0` (`0x4100c244`) + `SLEEP_TCS` 执行** |
 
 ### 阶段 1 `dwc3` 230 次/秒中断风暴 A/B 实测（亮屏插电 `udc_state=not attached`）
 
@@ -97,33 +97,75 @@ DBR-W10（高通 SM8250）主线 Linux `6.12.0` 原本出于稳定性考量全�
 
 ---
 
-## 五、下一步：阶段 3 真 `s2idle` 与 SM8250 `AOSD`/`CXSD` 深度睡眠计划
+## 五、阶段 3（3a / 3b / 3c / 3d / 3e）全链路 `s2idle` 与 `bi_tcxo=0` 攻关实录（已实机验收）
 
-当前阶段 2d 已将息屏待机压到 **`-0.75 ~ -0.88 W`**（电池续航由 ~5 小时提升至 **~30–36 小时**），并且已经提前扫清了阶段 3 的四大前置障碍：
-- ✅ 双 DSI + `NT36523` + `msm_dpu` 真 DPMS 断电/恢复稳定（`0007-phase2d-dpms-dpu-perf.patch`）；
-- ✅ `ILITEK_TDDI` 已接入 `drm_panel_follower`（`dbr_pen_probe.c` v5）；
-- ✅ `pm8941-pwrkey` 已在 `dts/fcam-memfix.dts` 补齐 `wakeup-source;`；
-- ✅ `ac6a000.camss` 与 `dwc3` 均已实现闲置 100% Runtime Suspend，`dby-chg.c` 使用 `system_freezable_wq` 不会在睡眠期间产生幽灵唤醒。
+### 1. 8 个主线 6.12 内核休眠补丁（`kernel/patches/0008..0015`）与外置驱动修复
 
-**阶段 3 实施步骤（目标：`~0.15–0.25 W`，待机 4–7 天）**：
-1. 检查内核 `CONFIG_PM_DEBUG`、`/sys/power/state`、`/sys/power/mem_sleep` 与 `/sys/kernel/debug/qcom_stats/{rpmh_master_stats,soc_sleep_stats}`；
-2. 逐级执行 `pm_test` 隔离演练：**`freezer` → `devices` → `platform` → `processors` → `core`**，逐一排查 `ath11k_pci`、`dwc3`、`btqca`、`qcom-camss`、`ilitek_ipio`、`dbr_pen_probe`、`dby-chg` 的 suspend/resume 回调；
-3. 验证真 `echo freeze > /sys/power/state`（`s2idle`）+ 物理 `pm8941_pwrkey` 按键唤醒，排查唤醒后音频（`q6asm-dai`）、Wi-Fi、蓝牙、触控与手写笔恢复；
-4. 评估移除 `/proc/cmdline` 中的 `clk_ignore_unused pd_ignore_unused`，观测 `rpmh_master_stats` / `soc_sleep_stats` 中 **`AOSD` / `CXSD`** 驻留率并排查任何投票阻断者。
+| 补丁 / 驱动 | 攻克的硬件问题 | 实机验证效果 |
+| :--- | :--- | :--- |
+| **`0008-phase3a-s2idle-resume-fixes.patch`** | 修复 `msm_dpu` writeback 路径、`i2c-qcom-cci` 及核心 `s2idle` 唤醒卡死 | 首次跑通真实 `echo freeze > /sys/power/state` + `pm8941_pwrkey` 按键秒醒 |
+| **`0009-phase3d-lpass-adsp-sleep-pm.patch`** | 修复 LPASS 音频子系统在 `s2idle` 中持续拉住 ADSP 的问题 | `qcom_stats/adsp` 在休眠期间达到 **100% 深度睡眠驻留** |
+| **`0010-phase3e-camcc-mmcx-pm.patch`** + **`fp5510.c`** | 修复 `camcc` 休眠后拉住 `mmcx` 电源域；`fp5510` 音圈马达改为互斥保护 + 延迟异步恢复 | `mmcx` 电源域 100% OFF，休眠唤醒后前/后摄与对焦 0 回归 |
+| **`0011-phase3b-dts-icc-active-only-disable-tz-nodes.patch`** | 修正 DTS 互连 `ACTIVE_ONLY` 标记并禁用生产 TZ 拦截的节点，确保 14/14 互连与电源控制器 `state_synced=1` | 消除 bootloader 互连锁死，唤醒与正常使用零卡顿 |
+| **`0012-phase3-fastrpc-freezable-wait-slpi-s2idle.patch`** | 根治 `fastrpc.ko` 在 `s2idle` 冻结用户态时向 `wait_for_completion_interruptible` 注入虚假信号导致 `dbr-hexagonrpcd` 异常退出 / SLPI 崩溃的问题（改用 `wait_for_completion_freezable`） | 连续多轮 `s2idle` 下 **SLPI 0 崩溃（`MainPID` 全程不变）**；注意：切勿用 `modprobe -r` 热卸载 `fastrpc.ko`（`qcom_glink` 重载会触发 `-EEXIST` UAF） |
+| **`0013-phase3c-snps-femto-v2-clk-suspend.patch`** | `phy-qcom-snps-femto-v2` 在挂起时显式关闭 USB HS-PHY `bi_tcxo` 时钟引用 | 解除第 1 个 `bi_tcxo` 钉子户，USB 唤醒热插拔正常 |
+| **`0014-phase3c-ufs-qcom-fix-phy-power-count-spm5.patch`** | 修复 `ufs-qcom` 在 `spm_lvl=5` 下 PHY `power_count` 配平问题 | 持久化 `spm_lvl=5` 后连续 10+ 轮 `s2idle` 100% 稳定，解除第 2 个 `bi_tcxo` 钉子户 |
+| **`0015-phase3c-pcie-qcom-suspend-deinit-resume-reinit.patch`** | `pcie-qcom` 在安全前提（`!dw_pcie_link_up() \|\| !qcom_pcie_has_active_ep()`）下于 `suspend_noirq` 反初始化 PCIe 主机并释放全部时钟，在 `resume_noirq` 完整重建链路与 Root Port | 解除第 3 个 `bi_tcxo` 钉子户；唤醒后 QCA6390 Gen2 x1 链路 **`100 ms` 恢复**，Wi-Fi 6 自动重连 |
+
+### 2. 用户态休眠协同（全链路延迟休眠锁 + 休眠钩子）
+
+- **`dbr-powerkey-lock` v4.1（两段式平板休眠 + 原生挂起回归）**：默认进入 **`s2idle`** 模式（`/etc/dbr-w10/screenoff-mode` 支持 `s2idle` / `dpms` / `backlight` 一键免重启切换）：按电源键先立刻锁屏并进入 **真 DPMS 息屏**（`~0.88 W`，0.5s 秒亮不断网），拔电息屏满 **`/etc/dbr-w10/s2idle-delay-sec`（默认 `600` 秒 = 10 分钟）** 后自动转入真 `s2idle` 挂起（`~0.315 W`）；**插电充电时默认不断网**（`/etc/dbr-w10/s2idle-on-ac=0`，持续保持真 DPMS 息屏，拔线后才重新计时）；桌面空闲锁屏直接跟随 GNOME `idle-delay`，同时完整恢复 GNOME 原生「挂起」菜单与电池自动挂起，唤醒后自动挂载 `1.5s` `KEY_POWER` 防误触去抖，保留 `开机键 + 音量-` 短按截屏与长按关机菜单；
+- **`dbr-mpencil.py` v3.2**：接入 `systemd-logind` `PrepareForSleep` 延迟休眠锁，休眠前同步放笔态、发 `a6 00` 并优雅断开 BlueZ BLE（`1.5s` 超时兜底），唤醒后有界退避重连；
+- **`dbr-pen-charger.py` v2**：接入 `PrepareForSleep` 延迟休眠锁，在内核冻结前强制关断 `CPS8601` 无线充 TX 与 5V 升压（`gpiochip3 50=0 92=0`），防止休眠期间带载升压；
+- **`dbr-sensor-proxy` v2.1 + `dbr-knuckle-screenshot` v2.1 + `/usr/lib/systemd/system-sleep/dbr-slpi-sensors-sleep`**：解决早期版本仅每 400–500 ms 轮询 `bl_power`、在进入 `s2idle` 时来不及关闭 400 Hz LIS2DW12 + 50 Hz 传感器流的问题，改为 `PrepareForSleep` 延迟休眠锁 + `SIGUSR1/SIGUSR2` self-pipe 毫秒级断流，让 **SLPI 休眠驻留率从 0% 提升至 100%**；
+- **`/usr/lib/systemd/system-sleep/dbr-usb-pm-sleep`** 与 **`dbr-wifi-pcie-pm`**：休眠前自动处理 USB `autosuspend_delay_ms=200` + UDC 解绑，并按 `/etc/dbr-w10/wifi-pcie-sleep`（默认 `1`）解绑/恢复 `ath11k_pci` + `pci-pwrctl-pwrseq` 配合补丁 `0015` 彻底关断 QCA6390 与 PCIe PHY。
+
+### 3. 硅片级深睡边界验证（`bi_tcxo=0` 与 `DDR=300 MHz` 实锤）
+
+通过自研只读原子态 X-Ray 模块（在 `SYSTEM_SUSPEND` 下无 MMIO 抓取内核态并在唤醒后比对 `APPS_RSC DRV 2` 硬件寄存器与 `sram@c3f0000`）完成了 SM8250 深度睡眠边界的完整实证：
+
+1. **Linux HLOS（DRV 2）侧 100% 清零已实锤**：
+   - `bi_tcxo` 降至 **`en=0, prep=0, active_children=0`**；
+   - `APPS_RSC` 硬件 `SLEEP_TCS` 已正确写入并**实际执行**（休眠前 `MC0=0x6000306d` 对应 `2092 MHz` DDR，20 秒 `s2idle` 期间 `sram@c3f0000` 的 `DDR_STATS` 整整 `20.6 s` 降至 `300 MHz`）；
+   - `xo.lvl=0`、`cx.lvl=0`、`mx.lvl=0`、`mmcx.lvl=0`、`ebi/gfx/lcx/lmx=0`、14/14 电源域全部 `OFF`、14/14 `state_synced=1`、`ADSP` + `SLPI` 双 100% 休眠、`QCA6390` Wi-Fi + 蓝牙全断电；
+   - 进一步对 `cmd-db` 中全部 22 项 Linux 从未触碰过的遗留资源（`MC1/SH1/SH5/SN10/CO1/CO3/CO4/CE0/IP0/ALC/NU0`、`qphy.lvl/mss.lvl`、`lnbclka1..3/rfclka1/3/rfclkd3/4`、`qcom_aoss` `qdss=0`、修正格式串的 `aoss_slp=enable` 以及 `prevent_ddr_collapse=0` / `prevent_cx_collapse=0`）做一次性清零扫雷，全部返回 `0`。
+2. **硬件底噪边界结论**：
+   - 即使上述 Linux HLOS（DRV 2）所有资源全部归零，`qcom_stats/{ddr, cxsd, aosd}` 仍保持 `0`，DDR 停在 `300 MHz` 档位，整机不插电暗屏 `s2idle` 实测稳定在 **`~80.6–81.1 mA`（`~315 mW`）**。
+   - 这证明最后残余的 `300 MHz` DDR 地板来自 **Linux HLOS（DRV 2）之外的华为闭源 XBL / TrustZone / AOP 固件底票**（HLOS 无权也不应越权改写）。在开源 Linux 侧能达到的极限内，DBR-W10 已实现 **16.7 倍待机降耗（`5.3 W → 0.315 W`，约 3.75 天理论待机）** 与零回归日常可用。
 
 ---
 
-## 六、回滚说明
+## 六、模式切换与回滚说明
 
-- **临时切换回假息屏（仅关背光，不改内核）**：
+- **一键切换电源键休眠模式（免重启）**：
   ```bash
+  # 切换为真 DPMS（不进 s2idle，不断 Wi-Fi，秒亮屏，待机 ~0.88 W）：
+  echo dpms | sudo tee /etc/dbr-w10/screenoff-mode
+  # 切回真 s2idle 深度睡眠（默认，待机 ~0.315 W）：
+  echo s2idle | sudo tee /etc/dbr-w10/screenoff-mode
+  # 切回纯背光息屏（应急回退）：
   echo backlight | sudo tee /etc/dbr-w10/screenoff-mode
-  systemctl --user restart dbr-powerkey-lock.service
   ```
-  切回真 DPMS 只需把 `backlight` 改回 `dpms` 并重启 `dbr-powerkey-lock.service`。
+- **调节锁屏后延迟进深睡时间与充电行为（免重启）**：
+  ```bash
+  # 设置拔电锁屏后多久自动进入 s2idle 深度睡眠（默认 600 秒 = 10 分钟；0 = 立刻进深睡；-1 = 仅手动挂起）：
+  echo 600 | sudo tee /etc/dbr-w10/s2idle-delay-sec
+  # 插电充电时是否自动进深睡（默认 0 = 充电停在真 DPMS 不断网；1 = 充电也按倒计时进深睡）：
+  echo 0 | sudo tee /etc/dbr-w10/s2idle-on-ac
+  ```
+- **独立开关 `s2idle` 期间 Wi-Fi PCIe 断电（免重启）**：
+  ```bash
+  # 休眠不断 Wi-Fi（保持后台快速恢复连接）：
+  echo 0 | sudo tee /etc/dbr-w10/wifi-pcie-sleep
+  # 休眠彻底断电 Wi-Fi PCIe（默认，最低待机功耗）：
+  echo 1 | sudo tee /etc/dbr-w10/wifi-pcie-sleep
+  ```
 - **临时停用息屏动态省电服务**：
   ```bash
   sudo systemctl disable --now dbr-screenoff-powersave.service
   ```
   服务停止时会通过 `trap` 自动恢复满频 CPU、Wi-Fi Power Save 关闭、GPU `5000ms` 以及 `usb_gadget/g1/UDC` 绑定。
-- **开发踩坑备注**：SM8250 下 `qcom-camss` 的 `csiphy0` 在设备树声明为 `LEVEL_HIGH (0x04)` 而驱动以 `IRQF_TRIGGER_RISING` 申请中断，因此同一次开机内热卸载重装 `qcom_camss` 会报 `-ENXIO`，更新 `qcom-camss.ko` 后请直接重启加载。
+- **开发踩坑备注**：
+  - SM8250 下 `qcom-camss` 的 `csiphy0` 在设备树声明为 `LEVEL_HIGH (0x04)` 而驱动以 `IRQF_TRIGGER_RISING` 申请中断，因此同一次开机内热卸载重装 `qcom_camss` 会报 `-ENXIO`，更新 `qcom-camss.ko` 后请直接重启加载；
+  - 切勿在线执行 `modprobe -r fastrpc` 热卸载 `fastrpc.ko`（`qcom_glink` 重载会触发 `-EEXIST` 崩溃），更新后请重启生效；
+  - 手动触发底层 `echo freeze > /sys/power/state` 测试前，必须先停止 `dbr-pen-charger.service` 并拉低 `gpiochip3 50=0 92=0`（走 `systemctl suspend` 或按电源键锁屏时已由延迟休眠锁与钩子自动处理）。

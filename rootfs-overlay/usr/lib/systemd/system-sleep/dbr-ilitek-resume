@@ -1,0 +1,4 @@
+#!/bin/sh
+# dbr_pen_probe v5 (drm_panel_follower) already handles TDDI firmware reload
+# cleanly on panel_prepared, and Phase 1/3 keeps cpuidle state1 enabled.
+exit 0

@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 """
-HUAWEI MatePad 11 (2023) DBR-W10 - Hardware Power Key, True DPMS & Screenshot Chord Daemon (v3)
+HUAWEI MatePad 11 (2023) DBR-W10 - Hardware Power Key, Two-Stage DPMS->s2idle & Screenshot Chord Daemon (v4.1)
 
 Features:
-  - True DPMS screen-off via Mutter PowerSaveMode (3 <-> 0) by default (Phase 2c kernel):
-      * Short press Power (< 1.2s) while screen ON:  Lock screen + True DPMS Off
-        (full MDSS/DPU/dual-DSI/PHY/RT4539 hardware suspend -> ~0.75-0.88W standby)
-      * Short press Power (< 1.2s) while screen OFF: True DPMS On (0-glitch wake)
-      * Long press Power (>= 1.2s):                  Screen ON + GNOME Shutdown dialog
-      * Auto-blank: 30s on lock screen / 600s desktop idle -> True DPMS Off
-  - Instant fallback switch (no service restart needed):
-      * /etc/dbr-w10/screenoff-mode (or env DBR_SCREENOFF_MODE):
-          "dpms" (default) -> True DPMS (PowerSaveMode 3 <-> 0)
-          "fake"           -> Legacy RT4539 bl_power (4 <-> 0, no DSI teardown)
+  - Three instant-switch screen-off modes via /etc/dbr-w10/screenoff-mode (or env DBR_SCREENOFF_MODE):
+      * "s2idle"    -> Two-stage tablet sleep:
+                       1) Short press Power / idle lock -> Lock screen + True DPMS Off (~0.88W, Wi-Fi stays ON, 0.5s instant wake)
+                       2) After /etc/dbr-w10/s2idle-delay-sec (default 600s = 10 min) on battery ->
+                          auto-enter systemd-logind s2idle freeze (~0.315W, ~3.75 days standby)
+                       3) While plugged into USB/AC charger (/etc/dbr-w10/s2idle-on-ac = 0 default):
+                          stays in True DPMS Off so Wi-Fi & downloads never drop while charging!
+                       (Set s2idle-delay-sec=0 for immediate suspend; -1 to disable timer and use manual GNOME Suspend)
+      * "dpms"      -> Lock screen + True DPMS Off only (PowerSaveMode 3 <-> 0, ~0.88W standby)
+      * "backlight" -> Legacy RT4539 bl_power (4 <-> 0, alias "fake", no DSI teardown)
+  - Short press Power (< 1.2s) while screen ON:  Lock screen + screen-off
+  - Short press Power (< 1.2s) while screen OFF: Wake screen ON (0-glitch wake, 1.5s s2idle wake debounce)
+  - Long press Power (>= 1.2s):                  Screen ON + GNOME Shutdown dialog
+  - Desktop idle lock follows GNOME Settings (org.gnome.desktop.session idle-delay) directly.
   - Hardware Screenshot Chord (while screen ON):
-      * Short press Power + VolDown together -> triggers GNOME 50 native full-screen
-        screenshot (<Shift>Print via uinput) without locking screen or dipping volume.
-      * Single VolDown clicks/holds are forwarded transparently via uinput.
+      * Short press Power + VolDown together -> native GNOME screenshot (<Shift>Print via uinput)
+      * Single VolDown clicks/holds forwarded transparently via uinput.
       * PMIC 8-10s hardware forced reboot is unaffected.
 
 Event-driven (GLib MainLoop + evdev + uinput + Gio.DBus): ~0% idle CPU.
@@ -64,7 +67,13 @@ BACKLIGHT_NAME = "rt4539-backlight"
 BL_POWER_PATH = f"/sys/class/backlight/{BACKLIGHT_NAME}/bl_power"
 DPMS_GLOB = "/sys/class/drm/card*-DSI-*/dpms"
 MODE_CONFIG_PATH = "/etc/dbr-w10/screenoff-mode"
+S2IDLE_DELAY_CONFIG_PATH = "/etc/dbr-w10/s2idle-delay-sec"
+S2IDLE_ON_AC_CONFIG_PATH = "/etc/dbr-w10/s2idle-on-ac"
 WAKE_DELAY_PATH = "/sys/module/rt4539_bl/parameters/wake_delay_ms"
+AC_ONLINE_PATHS = (
+    "/sys/class/power_supply/dby-chg/online",
+    "/sys/class/power_supply/tcpm-source-psy-c440000.spmi:pmic@2:typec@1500/online",
+)
 
 FB_BLANK_UNBLANK = 0
 FB_BLANK_POWERDOWN = 4
@@ -76,9 +85,16 @@ TOGGLE_COOLDOWN_DPMS_SEC = 1.10
 TOGGLE_COOLDOWN_FAKE_SEC = 0.35
 LOCK_SETTLE_DPMS_MS = 420
 LOCK_SETTLE_FAKE_MS = 220
+S2IDLE_ENTER_DELAY_MS = 850
+S2IDLE_WAKE_DEBOUNCE_SEC = 1.50
 WAKE_INPUT_DELAY_MS = 80
+DEFAULT_S2IDLE_DELAY_SEC = 600
 LOCK_SCREEN_AUTO_OFF_SEC = int(os.environ.get("DBR_LOCK_AUTO_OFF_SEC", "30"))
-DESKTOP_IDLE_LOCK_SEC = int(os.environ.get("DBR_IDLE_LOCK_SEC", "600"))
+DESKTOP_IDLE_LOCK_FALLBACK_SEC = int(os.environ.get("DBR_IDLE_LOCK_SEC", "600"))
+
+LOGIN1_BUS = "org.freedesktop.login1"
+LOGIN1_PATH = "/org/freedesktop/login1"
+LOGIN1_IFACE = "org.freedesktop.login1.Manager"
 
 MUTTER_BUS = "org.gnome.Mutter.DisplayConfig"
 MUTTER_PATH = "/org/gnome/Mutter/DisplayConfig"
@@ -146,17 +162,74 @@ def read_dpms_state(dpms_path=None):
         return "On"
 
 
+def clock_boottime():
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except Exception:
+        return time.monotonic()
+
+
+def normalize_screenoff_mode(val):
+    v = (val or "").strip().lower()
+    if v == "s2idle":
+        return "s2idle"
+    if v == "dpms":
+        return "dpms"
+    if v in ("backlight", "fake"):
+        return "backlight"
+    return ""
+
+
 def read_screenoff_mode():
-    env_mode = os.environ.get("DBR_SCREENOFF_MODE", "").strip().lower()
-    if env_mode in ("dpms", "fake"):
+    env_mode = normalize_screenoff_mode(os.environ.get("DBR_SCREENOFF_MODE", ""))
+    if env_mode:
         return env_mode
     try:
-        val = open(MODE_CONFIG_PATH, "r", encoding="utf-8").read().strip().lower()
-        if val in ("dpms", "fake"):
-            return val
+        file_mode = normalize_screenoff_mode(open(MODE_CONFIG_PATH, "r", encoding="utf-8").read())
+        if file_mode:
+            return file_mode
     except OSError:
         pass
-    return "dpms"
+    return "s2idle"
+
+
+def read_s2idle_delay_sec():
+    env_val = os.environ.get("DBR_S2IDLE_DELAY_SEC", "").strip()
+    if env_val:
+        try:
+            return int(env_val)
+        except ValueError:
+            pass
+    try:
+        raw = open(S2IDLE_DELAY_CONFIG_PATH, "r", encoding="utf-8").read().strip()
+        if raw:
+            return int(raw)
+    except (OSError, ValueError):
+        pass
+    return DEFAULT_S2IDLE_DELAY_SEC
+
+
+def read_s2idle_on_ac():
+    env_val = os.environ.get("DBR_S2IDLE_ON_AC", "").strip().lower()
+    if env_val:
+        return env_val in ("1", "true", "yes", "on")
+    try:
+        raw = open(S2IDLE_ON_AC_CONFIG_PATH, "r", encoding="utf-8").read().strip().lower()
+        if raw:
+            return raw in ("1", "true", "yes", "on")
+    except OSError:
+        pass
+    return False
+
+
+def is_on_ac_power():
+    for path in AC_ONLINE_PATHS:
+        try:
+            if open(path, "r", encoding="utf-8").read().strip() == "1":
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def read_wake_delay_ms():
@@ -256,6 +329,11 @@ class PowerKeyLockDaemon:
         self.dry_run = dry_run
         self.loop = GLib.MainLoop()
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        try:
+            self.sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except Exception as e:
+            log(f"WARN: system D-Bus unavailable ({e}); s2idle mode will fall back to dpms")
+            self.sys_bus = None
         self.dpms_path = find_dpms_path()
         self.pwr_fd = None
         self.pwr_grabbed = False
@@ -266,11 +344,19 @@ class PowerKeyLockDaemon:
         self.uinput = VirtualHotkeyDevice(dry_run=dry_run)
 
         self.screen_off = self._is_screen_off()
+        self.screen_off_since = time.monotonic() if self.screen_off else 0.0
         self.screensaver_active = False
         self.woke_on_lock_ts = 0.0
         self.last_action_ts = 0.0
         self.last_screenshot_ts = 0.0
         self.reset_idletime_supported = True
+        self.in_s2idle = False
+        self.s2idle_resume_ts = 0.0
+        self._suspend_offset = clock_boottime() - time.monotonic()
+        try:
+            self.session_settings = Gio.Settings.new("org.gnome.desktop.session")
+        except Exception:
+            self.session_settings = None
 
         self.pwr_pressed = False
         self.long_press_triggered = False
@@ -309,6 +395,16 @@ class PowerKeyLockDaemon:
             Gio.DBusSignalFlags.NONE,
             self._on_mutter_props_changed,
         )
+        if self.sys_bus is not None:
+            self.sys_bus.signal_subscribe(
+                LOGIN1_BUS,
+                LOGIN1_IFACE,
+                "PrepareForSleep",
+                LOGIN1_PATH,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_prepare_for_sleep,
+            )
 
     def _schedule(self, delay_ms, fn):
         holder = [0]
@@ -517,6 +613,14 @@ class PowerKeyLockDaemon:
         if active and not self.screen_off:
             self.woke_on_lock_ts = time.monotonic()
 
+    def _get_desktop_idle_lock_sec(self):
+        if self.session_settings is not None:
+            try:
+                return int(self.session_settings.get_uint("idle-delay"))
+            except Exception:
+                pass
+        return DESKTOP_IDLE_LOCK_FALLBACK_SEC
+
     def _on_mutter_props_changed(self, _conn, _sender, _path, _iface, _signal, params):
         try:
             _iface_name, changed, _invalidated = params.unpack()
@@ -526,16 +630,136 @@ class PowerKeyLockDaemon:
             mode = int(changed["PowerSaveMode"])
             log(f"Mutter PowerSaveMode changed -> {mode}")
             if mode != POWER_SAVE_ON:
+                if not self.screen_off:
+                    self.screen_off_since = time.monotonic()
                 self.screen_off = True
             elif read_bl_power() == FB_BLANK_UNBLANK:
                 self.screen_off = False
+                self.screen_off_since = 0.0
                 self.woke_on_lock_ts = time.monotonic()
 
+    def _can_suspend(self):
+        if self.sys_bus is None:
+            return "no-sysbus"
+        try:
+            res = self.sys_bus.call_sync(
+                LOGIN1_BUS,
+                LOGIN1_PATH,
+                LOGIN1_IFACE,
+                "CanSuspend",
+                None,
+                GLib.VariantType("(s)"),
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            return str(res.unpack()[0])
+        except Exception as e:
+            return f"err:{e}"
+
+    def _enter_s2idle(self):
+        if self.dry_run:
+            log("[DRY-RUN] would call org.freedesktop.login1.Manager.Suspend(false)")
+            return
+        if self.pwr_pressed or self.in_s2idle or not self._is_screen_off():
+            log("s2idle entry skipped (screen already awake or key active)")
+            return
+        can = self._can_suspend()
+        if can != "yes":
+            log(f"WARN: logind CanSuspend={can}; staying in True DPMS Off fallback")
+            return
+        self.in_s2idle = True
+        log("Entering s2idle via systemd-logind Suspend(false)")
+
+        def on_suspend_done(_conn, res, _user_data):
+            try:
+                self.sys_bus.call_finish(res)
+            except Exception as e:
+                self.in_s2idle = False
+                log(f"WARN: logind Suspend(false) failed ({e}); staying in True DPMS Off")
+
+        try:
+            self.sys_bus.call(
+                LOGIN1_BUS,
+                LOGIN1_PATH,
+                LOGIN1_IFACE,
+                "Suspend",
+                GLib.Variant("(b)", (False,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                10000,
+                None,
+                on_suspend_done,
+                None,
+            )
+        except Exception as e:
+            self.in_s2idle = False
+            log(f"WARN: logind Suspend(false) call error ({e}); staying in True DPMS Off")
+
+    def _check_boottime_wake(self, reason="boottime-jump"):
+        now_mono = time.monotonic()
+        cur_off = clock_boottime() - now_mono
+        jump = cur_off - self._suspend_offset
+        if jump >= 0.8:
+            self._suspend_offset = cur_off
+            self.in_s2idle = False
+            self.s2idle_resume_ts = now_mono
+            self.last_action_ts = now_mono
+            self._cancel_pending_timers()
+            self._cancel_long_press()
+            log(
+                f"Detected s2idle resume ({reason}, slept ~{jump:.1f}s); "
+                f"arming {S2IDLE_WAKE_DEBOUNCE_SEC:.1f}s KEY_POWER debounce"
+            )
+            if self._is_screen_off() or self.screen_off:
+                self._turn_screen_on("s2idle resume")
+            return True
+        return False
+
+    def _on_prepare_for_sleep(self, _conn, _sender, _path, _iface, _signal, params):
+        try:
+            sleeping = bool(params.unpack()[0])
+        except Exception:
+            return
+        now_mono = time.monotonic()
+        if sleeping:
+            self.in_s2idle = True
+            self._cancel_pending_timers()
+            self._cancel_long_press()
+            self.pwr_pressed = False
+            log("PrepareForSleep(true) -> suspending to s2idle")
+        else:
+            self.in_s2idle = False
+            self._suspend_offset = clock_boottime() - now_mono
+            self.s2idle_resume_ts = now_mono
+            self.last_action_ts = now_mono
+            self._cancel_pending_timers()
+            log(
+                f"PrepareForSleep(false) -> resumed from s2idle; "
+                f"arming {S2IDLE_WAKE_DEBOUNCE_SEC:.1f}s KEY_POWER debounce"
+            )
+            if self._is_screen_off() or self.screen_off:
+                self._turn_screen_on("PrepareForSleep resume")
+
     def _apply_screen_off(self, mode):
-        if mode == "dpms":
-            if self._set_mutter_power_save(POWER_SAVE_OFF):
-                return
-            log("WARN: True DPMS off failed; falling back to RT4539 bl_power=4")
+        self.screen_off_since = time.monotonic()
+        if mode in ("s2idle", "dpms"):
+            if not self._set_mutter_power_save(POWER_SAVE_OFF):
+                log("WARN: True DPMS off failed; falling back to RT4539 bl_power=4")
+                self._write_bl_power(FB_BLANK_POWERDOWN)
+            if mode == "s2idle":
+                delay_sec = read_s2idle_delay_sec()
+                if delay_sec == 0:
+                    if is_on_ac_power() and not read_s2idle_on_ac():
+                        log("AC power online (s2idle-on-ac=0) -> staying in True DPMS Off (Wi-Fi kept online)")
+                    else:
+                        self._schedule(S2IDLE_ENTER_DELAY_MS, self._enter_s2idle)
+                elif delay_sec > 0:
+                    if is_on_ac_power() and not read_s2idle_on_ac():
+                        log("Screen OFF -> True DPMS (AC online: Wi-Fi kept online; battery s2idle countdown starts on unplug)")
+                    else:
+                        log(f"Screen OFF -> True DPMS (auto-suspend to s2idle after {delay_sec}s on battery)")
+            return
         self._write_bl_power(FB_BLANK_POWERDOWN)
 
     def _turn_screen_off(self, reason="Short press"):
@@ -547,8 +771,16 @@ class PowerKeyLockDaemon:
             self._apply_screen_off(mode)
             return
 
-        settle_ms = LOCK_SETTLE_DPMS_MS if mode == "dpms" else LOCK_SETTLE_FAKE_MS
-        if mode == "dpms":
+        settle_ms = LOCK_SETTLE_DPMS_MS if mode in ("s2idle", "dpms") else LOCK_SETTLE_FAKE_MS
+        if mode == "s2idle":
+            delay_sec = read_s2idle_delay_sec()
+            if delay_sec == 0:
+                log(f"{reason} (screen ON) -> Lock screen + {settle_ms}ms + True DPMS Off + {S2IDLE_ENTER_DELAY_MS}ms + s2idle")
+            elif delay_sec > 0:
+                log(f"{reason} (screen ON) -> Lock screen + {settle_ms}ms + True DPMS Off (s2idle after {delay_sec}s on battery)")
+            else:
+                log(f"{reason} (screen ON) -> Lock screen + {settle_ms}ms + True DPMS Off (manual/GNOME suspend only)")
+        elif mode == "dpms":
             log(f"{reason} (screen ON) -> Lock screen + wait {settle_ms}ms + True DPMS PowerSaveMode=3")
         else:
             log(f"{reason} (screen ON) -> Lock screen + wait {settle_ms}ms + fallback RT4539 bl_power=4")
@@ -568,6 +800,7 @@ class PowerKeyLockDaemon:
         if read_bl_power() != FB_BLANK_UNBLANK:
             self._write_bl_power(FB_BLANK_UNBLANK)
         self.screen_off = False
+        self.screen_off_since = 0.0
         self.woke_on_lock_ts = time.monotonic()
         self._reset_mutter_idletime()
         # Inject a harmless KEY_WAKEUP tap during RT4539's dark mask window so
@@ -593,18 +826,33 @@ class PowerKeyLockDaemon:
         self.uinput.send_screenshot()
 
     def _on_periodic_tick(self):
+        self._check_boottime_wake("periodic")
         now = time.monotonic()
         if self.screen_off:
             if not self._is_screen_off():
                 # Woken externally (e.g. keyboard/mouse or Mutter)
                 self.screen_off = False
+                self.screen_off_since = 0.0
                 self.woke_on_lock_ts = now
             elif read_dpms_state(self.dpms_path) == "On":
-                # In legacy fake mode, keep Mutter idle reset so it doesn't double-blank.
-                # In True DPMS Off, stay completely silent (zero D-Bus wakeups).
+                # In legacy backlight mode, keep Mutter idle reset so it doesn't double-blank.
                 self._reset_mutter_idletime()
                 return True
             else:
+                # True DPMS Off: check two-stage battery-only s2idle timer (zero D-Bus traffic!)
+                if read_screenoff_mode() == "s2idle" and not self.in_s2idle:
+                    delay_sec = read_s2idle_delay_sec()
+                    if delay_sec >= 0:
+                        if is_on_ac_power() and not read_s2idle_on_ac():
+                            # Keep resetting timer while charging so unplugging starts a fresh countdown
+                            self.screen_off_since = now
+                        else:
+                            if self.screen_off_since <= 0.0:
+                                self.screen_off_since = now
+                            elapsed = now - self.screen_off_since
+                            if elapsed >= delay_sec:
+                                log(f"Screen OFF for {elapsed:.0f}s (>= {delay_sec}s, on battery) -> entering s2idle")
+                                self._enter_s2idle()
                 return True
 
         if self.screensaver_active:
@@ -617,13 +865,14 @@ class PowerKeyLockDaemon:
                 mode = read_screenoff_mode()
                 log(f"Lock screen idle {LOCK_SCREEN_AUTO_OFF_SEC}s -> screen OFF (mode={mode})")
                 self._apply_screen_off(mode)
-                if mode == "fake":
+                if mode == "backlight":
                     self._reset_mutter_idletime()
         else:
-            if DESKTOP_IDLE_LOCK_SEC > 0 and not self._is_idle_inhibited_by_others():
+            desktop_idle_sec = self._get_desktop_idle_lock_sec()
+            if desktop_idle_sec > 0 and not self._is_idle_inhibited_by_others():
                 idle_sec = self._get_mutter_idletime_sec()
-                if idle_sec >= DESKTOP_IDLE_LOCK_SEC:
-                    self._turn_screen_off(reason=f"Desktop idle {DESKTOP_IDLE_LOCK_SEC}s")
+                if idle_sec >= desktop_idle_sec:
+                    self._turn_screen_off(reason=f"Desktop idle {desktop_idle_sec}s")
         return True
 
     def _on_long_press_timeout(self):
@@ -646,6 +895,19 @@ class PowerKeyLockDaemon:
         return False
 
     def _handle_key_power(self, value):
+        just_woke = self._check_boottime_wake("KEY_POWER")
+        now = time.monotonic()
+        since_resume = (now - self.s2idle_resume_ts) if self.s2idle_resume_ts > 0.0 else 999.0
+        if self.in_s2idle or just_woke or since_resume < S2IDLE_WAKE_DEBOUNCE_SEC:
+            self.pwr_pressed = False
+            self.long_press_triggered = False
+            self.pwr_chord_consumed = False
+            self._cancel_long_press()
+            log(f"Debounced KEY_POWER (val={value}) after s2idle wake ({since_resume:.2f}s < {S2IDLE_WAKE_DEBOUNCE_SEC:.1f}s)")
+            if value == 0 and (self._is_screen_off() or self.screen_off):
+                self._turn_screen_on("s2idle wake key")
+            return
+
         if value == 1:
             self.pwr_pressed = True
             self.long_press_triggered = False
@@ -672,7 +934,7 @@ class PowerKeyLockDaemon:
                 return
 
             now = time.monotonic()
-            cooldown = TOGGLE_COOLDOWN_DPMS_SEC if read_screenoff_mode() == "dpms" else TOGGLE_COOLDOWN_FAKE_SEC
+            cooldown = TOGGLE_COOLDOWN_DPMS_SEC if read_screenoff_mode() in ("s2idle", "dpms") else TOGGLE_COOLDOWN_FAKE_SEC
             if (now - self.last_action_ts) < cooldown:
                 return
             self.last_action_ts = now
@@ -811,9 +1073,12 @@ class PowerKeyLockDaemon:
         log(
             f"Listening on {pwr_dev} ({PWRKEY_DEVICE_NAME}, grab={self.pwr_grabbed})"
             + (f" + {vol_dev} ({VOLDOWN_DEVICE_NAME}, grab={self.vol_grabbed})" if vol_dev else "")
-            + f"; mode={read_screenoff_mode()}, dpms={read_dpms_state(self.dpms_path)}, "
+            + f"; mode={read_screenoff_mode()}, s2idle_delay={read_s2idle_delay_sec()}s, "
+            + f"s2idle_on_ac={read_s2idle_on_ac()}, on_ac={is_on_ac_power()}, "
+            + f"can_suspend={self._can_suspend()}, dpms={read_dpms_state(self.dpms_path)}, "
             + f"bl_power={read_bl_power()}, wake_delay_ms={read_wake_delay_ms()}, "
-            + f"lock_auto_off={LOCK_SCREEN_AUTO_OFF_SEC}s, desktop_idle_lock={DESKTOP_IDLE_LOCK_SEC}s, dry_run={self.dry_run}"
+            + f"s2idle_debounce={S2IDLE_WAKE_DEBOUNCE_SEC}s, lock_auto_off={LOCK_SCREEN_AUTO_OFF_SEC}s, "
+            + f"desktop_idle_lock={self._get_desktop_idle_lock_sec()}s, dry_run={self.dry_run}"
         )
         try:
             self.loop.run()
@@ -857,12 +1122,26 @@ class PowerKeyLockDaemon:
 def main():
     if "--status" in sys.argv:
         dpms_path = find_dpms_path()
+        can_susp = "unknown"
+        try:
+            sbus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            can_susp = str(sbus.call_sync(
+                LOGIN1_BUS, LOGIN1_PATH, LOGIN1_IFACE, "CanSuspend",
+                None, GLib.VariantType("(s)"), Gio.DBusCallFlags.NONE, 1500, None
+            ).unpack()[0])
+        except Exception as e:
+            can_susp = f"err:{e}"
         print(f"screenoff_mode={read_screenoff_mode()} ({MODE_CONFIG_PATH})")
+        print(f"s2idle_delay_sec={read_s2idle_delay_sec()} ({S2IDLE_DELAY_CONFIG_PATH})")
+        print(f"s2idle_on_ac={read_s2idle_on_ac()} ({S2IDLE_ON_AC_CONFIG_PATH})")
+        print(f"on_ac_power={is_on_ac_power()}")
+        print(f"can_suspend={can_susp}")
         print(f"powerkey_device={find_event_device(PWRKEY_DEVICE_NAME)}")
         print(f"voldown_device={find_event_device(VOLDOWN_DEVICE_NAME)}")
         print(f"dpms={read_dpms_state(dpms_path)} ({dpms_path})")
         print(f"bl_power={read_bl_power()} ({BL_POWER_PATH})")
         print(f"wake_delay_ms={read_wake_delay_ms()} ({WAKE_DELAY_PATH})")
+        print(f"s2idle_wake_debounce_sec={S2IDLE_WAKE_DEBOUNCE_SEC}")
         return
     dry_run = "--dry-run" in sys.argv
     PowerKeyLockDaemon(dry_run=dry_run).run()

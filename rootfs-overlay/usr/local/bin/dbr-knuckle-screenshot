@@ -229,6 +229,10 @@ class UInputHotkey:
 class KnuckleDaemon:
     def __init__(self):
         self.running = True
+        self.sleeping = False
+        self.sig_r, self.sig_w = os.pipe()
+        os.set_blocking(self.sig_r, False)
+        os.set_blocking(self.sig_w, False)
         self.uinput = UInputHotkey()
         self.fd = None
         self.stream_open_ts = 0.0
@@ -241,8 +245,30 @@ class KnuckleDaemon:
         self.pending_first = None  # (ts, dz, px, py)
         self.cooldown_until = 0.0
 
+    def _wake_loop(self, byte=b"x"):
+        try:
+            os.write(self.sig_w, byte)
+        except OSError:
+            pass
+
+    def _drain_sig_pipe(self):
+        try:
+            while os.read(self.sig_r, 64):
+                pass
+        except OSError:
+            pass
+
     def stop(self, *_):
         self.running = False
+        self._wake_loop(b"q")
+
+    def on_sleep_pause(self, *_):
+        self.sleeping = True
+        self._wake_loop(b"s")
+
+    def on_sleep_resume(self, *_):
+        self.sleeping = False
+        self._wake_loop(b"r")
 
     def _open_accel_stream(self):
         ep = lookup_slpi()
@@ -370,7 +396,9 @@ class KnuckleDaemon:
     def run(self):
         signal.signal(signal.SIGINT, self.stop)
         signal.signal(signal.SIGTERM, self.stop)
-        log("DBR-W10 Knuckle Double-Tap Screenshot daemon started")
+        signal.signal(signal.SIGUSR1, self.on_sleep_pause)
+        signal.signal(signal.SIGUSR2, self.on_sleep_resume)
+        log("DBR-W10 Knuckle Double-Tap Screenshot daemon started (v2.1 sleep-aware)")
 
         buf = ctypes.create_string_buffer(65536)
         src = SockAddrQrtr()
@@ -380,19 +408,21 @@ class KnuckleDaemon:
 
         try:
             while self.running:
+                self._drain_sig_pipe()
                 now = time.monotonic()
                 if (now - last_bl_check) >= 0.4:
                     last_bl_check = now
                     screen_on = is_screen_on()
 
-                if not screen_on:
-                    self._close_accel_stream("screen off")
-                    time.sleep(0.4)
+                if self.sleeping or not screen_on:
+                    self._close_accel_stream("system sleep" if self.sleeping else "screen off")
+                    select.select([self.sig_r], [], [], 0.4)
+                    last_bl_check = 0.0
                     continue
 
                 if self.fd is None:
                     if not self._open_accel_stream():
-                        time.sleep(1.5)
+                        select.select([self.sig_r], [], [], 1.5)
                         continue
 
                 # Watchdog: reconnect if SLPI was not ready at boot or stalled after restart
@@ -400,7 +430,7 @@ class KnuckleDaemon:
                 if ref_ts > 0.0 and (now - ref_ts) >= 3.0:
                     why = "no initial samples (SLPI initializing)" if self.last_data_ts == 0.0 else "accel stream stalled"
                     self._close_accel_stream(why)
-                    time.sleep(1.5)
+                    select.select([self.sig_r], [], [], 1.5)
                     continue
 
                 # Expire stale pending first knock cleanly
@@ -414,8 +444,14 @@ class KnuckleDaemon:
                     if g is not None:
                         self.ref_frames.append((now, g))
 
-                rlist, _, _ = select.select([self.fd], [], [], 0.08)
+                rlist, _, _ = select.select([self.fd, self.sig_r], [], [], 0.08)
                 if not rlist:
+                    continue
+                if self.sig_r in rlist:
+                    self._drain_sig_pipe()
+                    if self.sleeping or not self.running:
+                        continue
+                if self.fd not in rlist:
                     continue
 
                 sl.value = ctypes.sizeof(src)
@@ -484,6 +520,11 @@ class KnuckleDaemon:
         finally:
             self._close_accel_stream("shutdown")
             self.uinput.close()
+            for pfd in (self.sig_r, self.sig_w):
+                try:
+                    os.close(pfd)
+                except OSError:
+                    pass
             log("Exited cleanly")
 
 

@@ -25,6 +25,10 @@
    - 在 SM8250 上从偏移 `0x0` 顺序读取 `qfprom0/nvmem` 会触碰 TrustZone XPU 保护的安全熔丝内存区域，**立即触发 SoC 硬件硬重启**！查询芯片型号请只读 `/sys/devices/soc0/{soc_id,revision,machine}`。
 8. **严禁未经「只读长时遥测 + 单测 + ABI 校验」直接修改 PM8150B 充电/旁路驱动或盲写 PMIC 寄存器！**
    - 任何涉及 `dby-chg` / PM8150B 供电路径的改动、参数调整或跨批次移植，**必须先阅读并严格执行 [`docs/DBR-W10_PM8150B旁路充电验证与开发记录.md`](docs/DBR-W10_PM8150B旁路充电验证与开发记录.md) 中的六阶段验证路径**（详见下文第 3 节），严禁跳步！
+9. **阶段 3 `s2idle` 内核与模块安全红线**：
+   - 严禁加载已被 `99-dbr-stability.conf` 拉黑的生产 TZ 敏感模块（`qcrypto`、`icc_bwmon`、`qcom_rng`、`gpi`、`qcom_wdt`、`coresight*`、`stm_core`、`lmh`）；
+   - 严禁在线执行 `modprobe -r fastrpc` 热卸载 `fastrpc.ko`（`qcom_glink` 重载会触发 `-EEXIST` 崩溃），替换模块后必须重启生效；
+   - 手动触发底层 `echo freeze > /sys/power/state` 测试前，必须先停 `dbr-pen-charger.service` 并拉低 `gpiochip3 50=0 92=0`；日常走 `systemctl suspend` 或电源键 `s2idle` 已由 `PrepareForSleep` 延迟休眠锁与 `system-sleep` 钩子自动保护。
 
 ## 2. 一键复用部署流程（对齐 `v1.0.4` 整合版）
 

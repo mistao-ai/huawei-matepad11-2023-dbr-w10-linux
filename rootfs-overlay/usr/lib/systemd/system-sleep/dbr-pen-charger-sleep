@@ -1,0 +1,9 @@
+#!/bin/sh
+case "$1" in
+  pre)
+    systemctl stop dbr-pen-charger.service || true
+    ;;
+  post)
+    systemctl start dbr-pen-charger.service || true
+    ;;
+esac

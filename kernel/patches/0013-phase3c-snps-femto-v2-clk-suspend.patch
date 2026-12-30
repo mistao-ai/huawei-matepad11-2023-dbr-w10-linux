@@ -1,0 +1,77 @@
+--- a/drivers/phy/qualcomm/phy-qcom-snps-femto-v2.c
++++ b/drivers/phy/qualcomm/phy-qcom-snps-femto-v2.c
+@@ -134,6 +134,7 @@
+ 	struct regulator_bulk_data vregs[SNPS_HS_NUM_VREGS];
+ 
+ 	bool phy_initialized;
++	bool clks_enabled;
+ 	enum phy_mode mode;
+ 	struct phy_override_seq update_seq_cfg[NUM_HSPHY_TUNING_PARAMS];
+ };
+@@ -196,13 +197,29 @@
+ 					   0, USB2_AUTO_RESUME);
+ 	}
+ 
++	if (hsphy->clks_enabled) {
++		clk_bulk_disable_unprepare(hsphy->num_clks, hsphy->clks);
++		hsphy->clks_enabled = false;
++	}
++
+ 	return 0;
+ }
+ 
+ static int qcom_snps_hsphy_resume(struct qcom_snps_hsphy *hsphy)
+ {
++	int ret;
++
+ 	dev_dbg(&hsphy->phy->dev, "Resume QCOM SNPS PHY, mode\n");
+ 
++	if (!hsphy->clks_enabled) {
++		ret = clk_bulk_prepare_enable(hsphy->num_clks, hsphy->clks);
++		if (ret) {
++			dev_err(&hsphy->phy->dev, "failed to enable clocks on resume, %d\n", ret);
++			return ret;
++		}
++		hsphy->clks_enabled = true;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -399,6 +416,7 @@
+ 		dev_err(&phy->dev, "failed to enable clocks, %d\n", ret);
+ 		goto poweroff_phy;
+ 	}
++	hsphy->clks_enabled = true;
+ 
+ 	ret = reset_control_assert(hsphy->phy_reset);
+ 	if (ret) {
+@@ -470,6 +488,7 @@
+ 
+ disable_clks:
+ 	clk_bulk_disable_unprepare(hsphy->num_clks, hsphy->clks);
++	hsphy->clks_enabled = false;
+ poweroff_phy:
+ 	regulator_bulk_disable(ARRAY_SIZE(hsphy->vregs), hsphy->vregs);
+ 
+@@ -481,7 +500,10 @@
+ 	struct qcom_snps_hsphy *hsphy = phy_get_drvdata(phy);
+ 
+ 	reset_control_assert(hsphy->phy_reset);
+-	clk_bulk_disable_unprepare(hsphy->num_clks, hsphy->clks);
++	if (hsphy->clks_enabled) {
++		clk_bulk_disable_unprepare(hsphy->num_clks, hsphy->clks);
++		hsphy->clks_enabled = false;
++	}
+ 	regulator_bulk_disable(ARRAY_SIZE(hsphy->vregs), hsphy->vregs);
+ 	hsphy->phy_initialized = false;
+ 
+@@ -508,6 +530,8 @@
+ MODULE_DEVICE_TABLE(of, qcom_snps_hsphy_of_match_table);
+ 
+ static const struct dev_pm_ops qcom_snps_hsphy_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
++				pm_runtime_force_resume)
+ 	SET_RUNTIME_PM_OPS(qcom_snps_hsphy_runtime_suspend,
+ 			   qcom_snps_hsphy_runtime_resume, NULL)
+ };

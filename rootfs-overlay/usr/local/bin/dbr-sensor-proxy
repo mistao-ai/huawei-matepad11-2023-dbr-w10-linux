@@ -444,6 +444,58 @@ class SensorProxyService:
         self.cand_orient = None
         self.cand_since = 0.0
         self.screen_off = False
+        self.sleeping = False
+        self._inhibit_fd = None
+
+    def _take_inhibit(self):
+        if not self.conn or self._inhibit_fd is not None:
+            return
+        try:
+            res, fd_list = self.conn.call_with_unix_fd_list_sync(
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "Inhibit",
+                GLib.Variant("(ssss)", (
+                    "sleep",
+                    "dbr-sensor-proxy",
+                    "Stop SLPI sensors before sleep",
+                    "delay",
+                )),
+                GLib.VariantType.new("(h)"),
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+                None,
+            )
+            idx = res.unpack()[0]
+            self._inhibit_fd = fd_list.steal_fds()[idx]
+            log(f"Acquired logind sleep delay inhibitor (fd={self._inhibit_fd})")
+        except Exception as e:
+            log(f"WARN failed to acquire sleep inhibitor: {e}")
+
+    def _release_inhibit(self):
+        if self._inhibit_fd is not None:
+            try:
+                os.close(self._inhibit_fd)
+            except OSError:
+                pass
+            self._inhibit_fd = None
+            log("Released logind sleep delay inhibitor")
+
+    def _on_prepare_for_sleep(self, _conn, _sender, _path, _iface, _sig, params):
+        entering = bool(params.unpack()[0])
+        if entering:
+            log("PrepareForSleep(true): stopping SLPI streams for deep sleep")
+            self.sleeping = True
+            self._sync_streams()
+            self._release_inhibit()
+        else:
+            log("PrepareForSleep(false): resumed from sleep")
+            self.sleeping = False
+            self._take_inhibit()
+            self._sync_streams()
+            GLib.timeout_add(600, lambda: (self._sync_streams(), False)[1])
 
     def _reset_accel_filter(self):
         self.fx = None
@@ -491,7 +543,7 @@ class SensorProxyService:
         return True
 
     def _sync_streams(self):
-        off = is_backlight_off()
+        off = is_backlight_off() or self.sleeping
         self.screen_off = off
         if self.accel_stream is not None:
             want_accel = sum(self.accel_clients.values()) > 0 and not off
@@ -665,7 +717,7 @@ class SensorProxyService:
         if not self.has_accel:
             self._probe_slpi()
         else:
-            off = is_backlight_off()
+            off = is_backlight_off() or self.sleeping
             if off != self.screen_off:
                 self._sync_streams()
         return True
@@ -697,6 +749,16 @@ class SensorProxyService:
             Gio.DBusSignalFlags.NONE,
             self._on_name_owner_changed,
         )
+        conn.signal_subscribe(
+            "org.freedesktop.login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            "/org/freedesktop/login1",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_prepare_for_sleep,
+        )
+        self._take_inhibit()
         self._probe_slpi()
 
     def _on_name_acquired(self, _conn, name):
@@ -726,6 +788,7 @@ class SensorProxyService:
                 self.accel_stream.stop()
             if self.light_stream:
                 self.light_stream.stop()
+            self._release_inhibit()
             if self.owner_id:
                 Gio.bus_unown_name(self.owner_id)
             log("Exited cleanly")

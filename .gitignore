@@ -30,3 +30,6 @@ edl_config.json
 *_ed25519.pub
 *.key
 *.pem
+
+__pycache__/
+*.pyc

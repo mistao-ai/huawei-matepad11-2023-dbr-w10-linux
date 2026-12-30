@@ -1,0 +1,67 @@
+#!/bin/sh
+# DBR-W10 Phase 3c: Power down QCA6390 Wi-Fi & PCIe PHY cleanly during s2idle
+# so qcom-pcie Patch 0015 deinitializes the host and releases bi_tcxo (xo.lvl=0).
+# Toggle anytime without reboot:
+#   echo 0 | sudo tee /etc/dbr-w10/wifi-pcie-sleep   (keep Wi-Fi powered in s2idle)
+#   echo 1 | sudo tee /etc/dbr-w10/wifi-pcie-sleep   (power off Wi-Fi in s2idle)
+CONF="/etc/dbr-w10/wifi-pcie-sleep"
+MARKER="/run/dbr-wifi-pcie-unbound"
+PCI_DEV="0000:01:00.0"
+PCI_CFG="/sys/bus/pci/devices/${PCI_DEV}/config"
+PCI_CTL="/sys/bus/pci/devices/${PCI_DEV}/power/control"
+ATH_DRV="/sys/bus/pci/drivers/ath11k_pci"
+PWRCTL_DEV="1c00000.pcie:pcie@0:wifi@0"
+PWRCTL_DRV="/sys/bus/platform/drivers/pci-pwrctl-pwrseq"
+
+is_enabled() {
+  [ -f "$CONF" ] || return 1
+  val="$(tr -d ' \t\r\n' < "$CONF" 2>/dev/null || echo 0)"
+  case "$val" in
+    1|yes|true|on|enabled) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+case "$1" in
+  pre)
+    is_enabled || exit 0
+    [ -e "$PCI_CFG" ] || exit 0
+    ip link set wlp1s0 down 2>/dev/null || true
+    sleep 0.1
+    if [ -e "${ATH_DRV}/${PCI_DEV}" ]; then
+      printf '%s' "$PCI_DEV" > "${ATH_DRV}/unbind" 2>/dev/null || true
+      sleep 0.1
+    fi
+    if [ -e "${PWRCTL_DRV}/${PWRCTL_DEV}" ]; then
+      printf '%s' "$PWRCTL_DEV" > "${PWRCTL_DRV}/unbind" 2>/dev/null || true
+      sleep 0.3
+    fi
+    # Touch config space once so link-down state settles before pcie suspend_noirq
+    dd if="$PCI_CFG" bs=4 count=1 status=none >/dev/null 2>&1 || true
+    touch "$MARKER" 2>/dev/null || true
+    ;;
+  post)
+    if [ ! -f "$MARKER" ] && [ -e "${ATH_DRV}/${PCI_DEV}" ] && [ -e "${PWRCTL_DRV}/${PWRCTL_DEV}" ]; then
+      exit 0
+    fi
+    rm -f "$MARKER" 2>/dev/null || true
+    if [ ! -e "${PWRCTL_DRV}/${PWRCTL_DEV}" ] && [ -w "${PWRCTL_DRV}/bind" ]; then
+      printf '%s' "$PWRCTL_DEV" > "${PWRCTL_DRV}/bind" 2>/dev/null || true
+    fi
+    # Wait up to 2.5s for QCA6390 (17cb:1101) PCIe Gen2 x1 link recovery (~100ms typical)
+    i=0
+    while [ "$i" -lt 25 ]; do
+      sleep 0.1
+      id="$(od -An -tx2 -N4 "$PCI_CFG" 2>/dev/null | tr -s ' ' | sed 's/^ //;s/ $//')"
+      if [ "$id" = "17cb 1101" ]; then
+        break
+      fi
+      i=$((i + 1))
+    done
+    if [ ! -e "${ATH_DRV}/${PCI_DEV}" ] && [ -w "${ATH_DRV}/bind" ]; then
+      printf '%s' "$PCI_DEV" > "${ATH_DRV}/bind" 2>/dev/null || true
+    fi
+    [ -w "$PCI_CTL" ] && echo on > "$PCI_CTL" 2>/dev/null || true
+    ;;
+esac
+exit 0
