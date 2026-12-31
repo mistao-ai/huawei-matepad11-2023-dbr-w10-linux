@@ -21,6 +21,15 @@ const BYPASS_CONF_PATH = GLib.build_filenamev([BYPASS_CONF_DIR, 'bypass-chg.json
 const VCAM_RUNTIME_DIR = GLib.get_user_runtime_dir();
 const VCAM_SOURCE_PATH = GLib.build_filenamev([VCAM_RUNTIME_DIR, 'dbr-vcam-video20-source']);
 const VCAM_STATUS_PATH = GLib.build_filenamev([VCAM_RUNTIME_DIR, 'dbr-vcam-status.json']);
+const VCAM_ZOOM_PATH = GLib.build_filenamev([VCAM_RUNTIME_DIR, 'dbr-cam-zoom']);
+const VCAM_AF_CTRL_PATH = GLib.build_filenamev([VCAM_RUNTIME_DIR, 'dbr-cam-af-ctrl']);
+const VCAM_ISP_STATUS_PATH = GLib.build_filenamev([VCAM_RUNTIME_DIR, 'dbr-cam-isp-status.json']);
+const CAM_ZOOM_PRESETS = [
+    {label: '1x', value: 1.0},
+    {label: '1.5x', value: 1.5},
+    {label: '2x', value: 2.0},
+    {label: '3x', value: 3.0},
+];
 const CAM_FOCUS_PRESETS = [
     {label: '远景', value: 120},
     {label: '常规', value: 260},
@@ -354,7 +363,85 @@ class SysMonIndicator extends PanelMenu.Button {
             }
         } catch (_e) {
         }
-        return {source, streaming, activeLens, fps};
+        let zoom = 1.0;
+        try {
+            const zr = Number.parseFloat(readText(VCAM_ZOOM_PATH) || '1.0');
+            if (Number.isFinite(zr))
+                zoom = Math.max(1.0, Math.min(4.0, zr));
+        } catch (_e) {
+        }
+        let afMode = 'caf';
+        try {
+            const ar = readText(VCAM_AF_CTRL_PATH);
+            if (ar) {
+                const a = JSON.parse(ar);
+                if (a && a.mode)
+                    afMode = String(a.mode);
+            }
+        } catch (_e) {
+        }
+        let ispLive = false;
+        let ispHasLens = false;
+        try {
+            const ir = readText(VCAM_ISP_STATUS_PATH);
+            if (ir) {
+                const ist = JSON.parse(ir);
+                const nowSec = Date.now() / 1000.0;
+                if (ist && ist.streaming && (nowSec - Number(ist.updated_at || 0)) < 2.5) {
+                    ispLive = true;
+                    ispHasLens = Boolean(ist.has_lens);
+                }
+            }
+        } catch (_e) {
+        }
+        return {source, streaming, activeLens, fps, zoom, afMode, ispLive, ispHasLens};
+    }
+
+    _writeAfCtrl(patch) {
+        let cur = {mode: 'caf', manual_pos: 260, trigger_seq: 0};
+        try {
+            const raw = readText(VCAM_AF_CTRL_PATH);
+            if (raw)
+                cur = Object.assign(cur, JSON.parse(raw));
+        } catch (_e) {
+        }
+        if (patch.mode !== undefined)
+            cur.mode = patch.mode;
+        if (patch.manual_pos !== undefined)
+            cur.manual_pos = patch.manual_pos;
+        if (patch.trigger)
+            cur.trigger_seq = Number(cur.trigger_seq || 0) + 1;
+        GLib.mkdir_with_parents(VCAM_RUNTIME_DIR, 0o700);
+        GLib.file_set_contents(VCAM_AF_CTRL_PATH, JSON.stringify(cur));
+    }
+
+    _setCameraZoom(z) {
+        try {
+            const val = Math.max(1.0, Math.min(4.0, Number(z)));
+            GLib.mkdir_with_parents(VCAM_RUNTIME_DIR, 0o700);
+            GLib.file_set_contents(VCAM_ZOOM_PATH, `${val.toFixed(2)}\n`);
+            this._spawnDetached(['systemctl', '--user', 'kill', '-s', 'USR1', 'dbr-vcam-relay.service']);
+            const tag = Math.abs(val - Math.round(val)) < 0.04 ? `${Math.round(val)}x` : `${val.toFixed(1)}x`;
+            this._sendCameraNotify('画面变焦', `当前数字变焦：${tag}`);
+            this._refreshCameraUi();
+        } catch (e) {
+            this._sendCameraNotify('设置变焦失败', e.message);
+        }
+    }
+
+    _triggerAutoFocus(enableCaf) {
+        try {
+            if (enableCaf) {
+                this._writeAfCtrl({mode: 'caf', trigger: true});
+                this._sendCameraNotify('后置自动对焦', '已开启连续自动对焦 (CAF)');
+            } else {
+                this._writeAfCtrl({trigger: true});
+                this._sendCameraNotify('后置对焦', '已触发一键自动对焦');
+            }
+            this._refreshCameraUi();
+        } catch (e) {
+            this._sendCameraNotify('自动对焦失败', e.message);
+        }
     }
 
     _spawnDetached(argv) {
@@ -405,6 +492,10 @@ class SysMonIndicator extends PanelMenu.Button {
     }
 
     _applyRearFocusPreset(label, value) {
+        try {
+            this._writeAfCtrl({mode: 'manual', manual_pos: value, trigger: false});
+        } catch (_e) {
+        }
         const subdev = this._findFp5510Subdev();
         if (!subdev) {
             this._sendCameraNotify('后置对焦提示', '未检测到后置对焦马达');
@@ -422,9 +513,9 @@ class SysMonIndicator extends PanelMenu.Button {
                         this._camFocusVal = value;
                         if (!this._destroyed)
                             this._refreshCameraUi();
-                        this._sendCameraNotify(`后置对焦 · ${label}`, `后置已对焦至 ${value}`);
+                        this._sendCameraNotify(`后置手动对焦 · ${label}`, `后置已对焦至 ${value}`);
                     } else {
-                        this._sendCameraNotify('后置对焦提示', '请先开启后置摄像头预览后再调焦');
+                        this._sendCameraNotify('后置对焦提示', '已切换手动焦距，开启后置预览后生效');
                     }
                 } catch (_e) {
                     this._sendCameraNotify('后置对焦提示', '请先开启后置摄像头预览后再调焦');
@@ -442,19 +533,25 @@ class SysMonIndicator extends PanelMenu.Button {
         const isRear = st.source === 'rear';
         this._camIsRear = isRear;
         const liveLens = st.activeLens || st.source;
+        const zoomTag = st.zoom > 1.04
+            ? ` · ${Math.abs(st.zoom - Math.round(st.zoom)) < 0.04 ? Math.round(st.zoom) : st.zoom.toFixed(1)}x`
+            : '';
 
         this._camBadge.remove_style_class_name('dbr-sysmon-pill-blue');
         this._camBadge.remove_style_class_name('dbr-sysmon-pill-green');
         this._camBadge.remove_style_class_name('dbr-sysmon-pill-teal');
         if (st.streaming) {
             const fpsTag = st.fps >= 1 ? ` ${Math.round(st.fps)}` : '';
-            this._camBadge.text = `● ${liveLens === 'rear' ? '后置' : '前置'}${fpsTag}`;
+            this._camBadge.text = `● ${liveLens === 'rear' ? '后置' : '前置'}${fpsTag}${zoomTag}`;
+            this._camBadge.add_style_class_name('dbr-sysmon-pill-green');
+        } else if (st.ispLive) {
+            this._camBadge.text = `● ${st.ispHasLens ? '后置' : '前置'}${zoomTag}`;
             this._camBadge.add_style_class_name('dbr-sysmon-pill-green');
         } else if (isRear) {
-            this._camBadge.text = '后置';
+            this._camBadge.text = `后置${zoomTag}`;
             this._camBadge.add_style_class_name('dbr-sysmon-pill-teal');
         } else {
-            this._camBadge.text = '前置';
+            this._camBadge.text = `前置${zoomTag}`;
             this._camBadge.add_style_class_name('dbr-sysmon-pill-blue');
         }
 
@@ -465,13 +562,27 @@ class SysMonIndicator extends PanelMenu.Button {
         else
             this._camFrontBtn.add_style_class_name('dbr-sysmon-mini-btn-blue');
 
-        if (this._camFocusSection)
-            this._camFocusSection.visible = isRear && this._detailsExpanded;
+        if (this._camZoomSection)
+            this._camZoomSection.visible = this._detailsExpanded;
+        for (const item of (this._camZoomBtns || [])) {
+            item.btn.remove_style_class_name('dbr-sysmon-focus-btn-active');
+            if (Math.abs(st.zoom - item.value) <= 0.08)
+                item.btn.add_style_class_name('dbr-sysmon-focus-btn-active');
+        }
 
+        const showRearFocus = (isRear || (st.ispLive && st.ispHasLens)) && this._detailsExpanded;
+        if (this._camFocusSection)
+            this._camFocusSection.visible = showRearFocus;
+
+        if (this._camAfAutoBtn) {
+            this._camAfAutoBtn.remove_style_class_name('dbr-sysmon-focus-btn-active');
+            if (st.afMode === 'caf')
+                this._camAfAutoBtn.add_style_class_name('dbr-sysmon-focus-btn-active');
+        }
         for (const item of this._camFocusBtns) {
             item.btn.remove_style_class_name('dbr-sysmon-focus-btn-active');
             item.btn.remove_style_class_name('dbr-sysmon-focus-btn-muted');
-            if (isRear && item.value === this._camFocusVal)
+            if (st.afMode === 'manual' && item.value === this._camFocusVal)
                 item.btn.add_style_class_name('dbr-sysmon-focus-btn-active');
         }
     }
@@ -836,7 +947,7 @@ class SysMonIndicator extends PanelMenu.Button {
         const openPanelBtn = new St.Button({
             style_class: 'dbr-sysmon-cam-btn dbr-sysmon-mini-btn',
             can_focus: true,
-            label: '调焦',
+            label: '控制',
         });
         openPanelBtn.connect('clicked', () => {
             this.menu.close();
@@ -860,12 +971,46 @@ class SysMonIndicator extends PanelMenu.Button {
         camTopRow.add_child(camCtrlBox);
         camCard.add_child(camTopRow);
 
-        // Rear focus presets row (auto-shows only when Rear is selected & details expanded)
-        this._camFocusSection = new St.BoxLayout({
+        // Digital zoom presets row (shows when details expanded, works for Front & Rear + GNOME Camera)
+        this._camZoomSection = new St.BoxLayout({
             vertical: false,
             x_expand: true,
             style_class: 'dbr-sysmon-details',
             style: 'spacing: 8px;',
+            visible: false,
+        });
+        this._camZoomSection.add_child(new St.Label({
+            text: '画面变焦',
+            style_class: 'dbr-sysmon-kv-key',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        const camZoomRow = new St.BoxLayout({
+            vertical: false,
+            x_expand: true,
+            style: 'spacing: 5px;',
+        });
+        camZoomRow.layout_manager.homogeneous = true;
+        this._camZoomBtns = [];
+        for (const preset of CAM_ZOOM_PRESETS) {
+            const btn = new St.Button({
+                style_class: 'dbr-sysmon-focus-btn',
+                x_expand: true,
+                can_focus: true,
+                label: preset.label,
+            });
+            btn.connect('clicked', () => this._setCameraZoom(preset.value));
+            camZoomRow.add_child(btn);
+            this._camZoomBtns.push({btn, value: preset.value, label: preset.label});
+        }
+        this._camZoomSection.add_child(camZoomRow);
+        camCard.add_child(this._camZoomSection);
+
+        // Rear focus presets row (auto-shows when Rear is active/selected & details expanded)
+        this._camFocusSection = new St.BoxLayout({
+            vertical: false,
+            x_expand: true,
+            style_class: 'dbr-sysmon-details',
+            style: 'spacing: 6px;',
             visible: false,
         });
         this._camFocusSection.add_child(new St.Label({
@@ -876,9 +1021,18 @@ class SysMonIndicator extends PanelMenu.Button {
         const camFocusRow = new St.BoxLayout({
             vertical: false,
             x_expand: true,
-            style: 'spacing: 5px;',
+            style: 'spacing: 4px;',
         });
         camFocusRow.layout_manager.homogeneous = true;
+        this._camAfAutoBtn = new St.Button({
+            style_class: 'dbr-sysmon-focus-btn',
+            x_expand: true,
+            can_focus: true,
+            label: '自动',
+        });
+        this._camAfAutoBtn.connect('clicked', () => this._triggerAutoFocus(true));
+        camFocusRow.add_child(this._camAfAutoBtn);
+
         this._camFocusBtns = [];
         for (const preset of CAM_FOCUS_PRESETS) {
             const btn = new St.Button({

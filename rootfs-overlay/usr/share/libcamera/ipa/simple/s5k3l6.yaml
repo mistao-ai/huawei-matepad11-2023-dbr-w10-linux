@@ -33,4 +33,5 @@ algorithms:
                   0.0369, -0.5901,  1.5531 ]
   - Adjust:
   - Agc:
+  - Af:
 ...

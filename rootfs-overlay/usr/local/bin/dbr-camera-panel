@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-HUAWEI MatePad 11 (2023) DBR-W10 - Camera Helper (相机助手)
+HUAWEI MatePad 11 (2023) DBR-W10 - Camera Helper (相机助手 v2.0)
 Compact GTK4 + Libadwaita floating panel providing:
-  1. Rear camera (s5k3l6 + fp5510 VCM) manual focus presets & smooth touch slider
-  2. One-tap Front <-> Rear hot-swap for WeChat / QQ / Feishu / Tencent Meeting (/dev/video20)
-  3. Quick launch button for GNOME Camera (snapshot)
+  1. Rear camera (s5k3l6 + fp5510 VCM) Continuous Auto-Focus (CAF), One-Shot AF trigger,
+     and manual focus presets / smooth touch slider (0..1023)
+  2. Real-time seamless Digital Zoom (1.0x - 4.0x) working across BOTH GNOME Camera
+     (via patched libcamera SoftISP) and WeChat/QQ/Feishu/Tencent Meeting/Chrome
+  3. One-tap Front <-> Rear hot-swap for WeChat / QQ / Feishu / Tencent Meeting (/dev/video20)
 """
 
 import errno
@@ -16,6 +18,7 @@ import queue
 import struct
 import subprocess
 import threading
+import time
 
 import gi
 
@@ -38,15 +41,29 @@ FOCUS_PRESETS = [
     ("微距", 720),
 ]
 
+ZOOM_MIN = 1.0
+ZOOM_MAX = 4.0
+ZOOM_STEP = 0.25
+ZOOM_PRESETS = [
+    ("1x", 1.0),
+    ("1.5x", 1.5),
+    ("2x", 2.0),
+    ("3x", 3.0),
+    ("4x", 4.0),
+]
+
 RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 OVERRIDE_PATH = os.path.join(RUNTIME_DIR, "dbr-vcam-video20-source")
+ZOOM_PATH = os.path.join(RUNTIME_DIR, "dbr-cam-zoom")
+AF_CTRL_PATH = os.path.join(RUNTIME_DIR, "dbr-cam-af-ctrl")
+ISP_STATUS_PATH = os.path.join(RUNTIME_DIR, "dbr-cam-isp-status.json")
 STATUS_PATH = os.path.join(RUNTIME_DIR, "dbr-vcam-status.json")
 
 CSS = b"""
 .cam-card {
     background-color: alpha(@card_bg_color, 0.96);
     border-radius: 14px;
-    padding: 12px 14px;
+    padding: 11px 14px;
     border: 1px solid alpha(@borders, 0.55);
 }
 .section-title {
@@ -78,18 +95,18 @@ CSS = b"""
     color: @success_color;
 }
 .preset-btn {
-    min-height: 38px;
+    min-height: 36px;
     font-weight: 600;
     border-radius: 10px;
 }
 .lens-btn {
-    min-height: 42px;
+    min-height: 40px;
     font-weight: 600;
     border-radius: 10px;
 }
 .step-btn {
-    min-width: 38px;
-    min-height: 38px;
+    min-width: 36px;
+    min-height: 36px;
     font-weight: 700;
     border-radius: 999px;
 }
@@ -98,6 +115,14 @@ CSS = b"""
     opacity: 0.72;
 }
 """
+
+
+def _atomic_write(path, content):
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp, path)
 
 
 def find_fp5510_subdev():
@@ -146,12 +171,7 @@ def read_video20_source():
 
 
 def write_video20_source(lens):
-    os.makedirs(RUNTIME_DIR, exist_ok=True)
-    tmp = OVERRIDE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(f"{lens}\n")
-    os.replace(tmp, OVERRIDE_PATH)
-    # Prompt dbr-vcam-relay immediately (best-effort; watcher also polls every 0.3s)
+    _atomic_write(OVERRIDE_PATH, f"{lens}\n")
     subprocess.Popen(
         ["systemctl", "--user", "kill", "-s", "USR1", "dbr-vcam-relay.service"],
         stdout=subprocess.DEVNULL,
@@ -159,9 +179,54 @@ def write_video20_source(lens):
     )
 
 
-def read_relay_status():
+def read_zoom():
     try:
-        with open(STATUS_PATH, "r", encoding="utf-8") as f:
+        val = float(open(ZOOM_PATH, "r", encoding="utf-8").read().strip())
+        return max(ZOOM_MIN, min(ZOOM_MAX, val))
+    except Exception:
+        return 1.0
+
+
+def write_zoom(zoom):
+    z = max(ZOOM_MIN, min(ZOOM_MAX, float(zoom)))
+    _atomic_write(ZOOM_PATH, f"{z:.2f}\n")
+    subprocess.Popen(
+        ["systemctl", "--user", "kill", "-s", "USR1", "dbr-vcam-relay.service"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def read_af_ctrl():
+    default = {"mode": "caf", "manual_pos": 260, "trigger_seq": 0}
+    try:
+        with open(AF_CTRL_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        mode = str(data.get("mode", "caf")).lower()
+        if mode not in ("caf", "single", "manual"):
+            mode = "caf"
+        pos = max(FOCUS_MIN, min(FOCUS_MAX, int(data.get("manual_pos", 260))))
+        seq = int(data.get("trigger_seq", 0))
+        return {"mode": mode, "manual_pos": pos, "trigger_seq": seq}
+    except Exception:
+        return default
+
+
+def write_af_ctrl(mode=None, manual_pos=None, trigger=False):
+    cur = read_af_ctrl()
+    if mode is not None:
+        cur["mode"] = mode
+    if manual_pos is not None:
+        cur["manual_pos"] = max(FOCUS_MIN, min(FOCUS_MAX, int(manual_pos)))
+    if trigger:
+        cur["trigger_seq"] = int(cur.get("trigger_seq", 0)) + 1
+    _atomic_write(AF_CTRL_PATH, json.dumps(cur))
+    return cur
+
+
+def read_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
     except Exception:
         return None
@@ -174,8 +239,14 @@ def preset_name_for_value(val):
     return None
 
 
+def format_zoom(z):
+    if abs(z - round(z)) < 0.04:
+        return f"{int(round(z))}x"
+    return f"{z:.1f}x"
+
+
 class FocusWorker(threading.Thread):
-    """Background worker that coalesces slider updates and applies fp5510 focus without blocking UI."""
+    """Background worker that applies manual fp5510 focus without blocking UI."""
 
     def __init__(self, on_result):
         super().__init__(daemon=True)
@@ -196,7 +267,6 @@ class FocusWorker(threading.Thread):
             val = self._q.get()
             if val is None or self._stop:
                 break
-            # Coalesce rapid slider drags -> only apply the newest requested value
             while True:
                 try:
                     nxt = self._q.get_nowait()
@@ -209,6 +279,12 @@ class FocusWorker(threading.Thread):
             if self._stop:
                 break
 
+            # Always record manual mode in AF control IPC so native CAF yields immediately
+            try:
+                write_af_ctrl(mode="manual", manual_pos=val, trigger=False)
+            except OSError:
+                pass
+
             if not self._dev or not os.path.exists(self._dev):
                 self._dev = find_fp5510_subdev()
             if not self._dev:
@@ -220,7 +296,7 @@ class FocusWorker(threading.Thread):
                 GLib.idle_add(self._on_result, True, actual, None)
             except OSError as e:
                 if e.errno in (errno.ETIMEDOUT, errno.EIO, errno.ENXIO, errno.EAGAIN):
-                    GLib.idle_add(self._on_result, False, val, "请先开启后置摄像头预览")
+                    GLib.idle_add(self._on_result, False, val, "已设手动 · 开启后置生效")
                 else:
                     GLib.idle_add(self._on_result, False, val, f"调焦失败 ({e.strerror})")
 
@@ -228,31 +304,34 @@ class FocusWorker(threading.Thread):
 class CameraPanelWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="相机助手")
-        self.set_default_size(396, 336)
-        self.set_size_request(360, 300)
+        self.set_default_size(412, 470)
+        self.set_size_request(372, 420)
 
         self._updating_scale = False
+        self._updating_zoom = False
         self._updating_lens = False
+        self._updating_af_btn = False
         self._preset_buttons = {}
+        self._zoom_buttons = {}
 
-        # Read initial focus position if available (non-blocking quick read)
-        initial_focus = 260
+        af_ctrl = read_af_ctrl()
+        initial_focus = af_ctrl["manual_pos"]
         subdev = find_fp5510_subdev()
         if subdev:
             try:
                 initial_focus = v4l2_get_focus(subdev)
             except OSError:
                 pass
+        initial_zoom = read_zoom()
 
         self._worker = FocusWorker(self._on_focus_result)
         self._worker.start()
 
-        # Layout
         toolbar_view = Adw.ToolbarView()
         self.set_content(toolbar_view)
 
         header = Adw.HeaderBar()
-        header.set_title_widget(Adw.WindowTitle(title="相机助手", subtitle="MatePad 11 · DBR-W10"))
+        header.set_title_widget(Adw.WindowTitle(title="相机助手", subtitle="MatePad 11 · 对焦与变焦"))
 
         open_cam_btn = Gtk.Button()
         open_cam_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -265,15 +344,70 @@ class CameraPanelWindow(Adw.ApplicationWindow):
 
         toolbar_view.add_top_bar(header)
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         root.set_margin_top(10)
         root.set_margin_bottom(12)
         root.set_margin_start(14)
         root.set_margin_end(14)
         toolbar_view.set_content(root)
 
-        # --- Card 1: Rear Camera Manual Focus ---
-        focus_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        # --- Card 1: Digital Zoom (Global: GNOME Camera + WeChat/Meeting) ---
+        zoom_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
+        zoom_card.add_css_class("cam-card")
+        root.append(zoom_card)
+
+        zoom_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        zoom_title = Gtk.Label(label="画面变焦（全局实时）", xalign=0)
+        zoom_title.add_css_class("section-title")
+        zoom_title.set_hexpand(True)
+        zoom_head.append(zoom_title)
+
+        self._zoom_badge = Gtk.Label(label=format_zoom(initial_zoom))
+        self._zoom_badge.add_css_class("status-pill")
+        zoom_head.append(self._zoom_badge)
+        zoom_card.append(zoom_head)
+
+        z_preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        z_preset_row.set_homogeneous(True)
+        for label, zval in ZOOM_PRESETS:
+            btn = Gtk.Button(label=label)
+            btn.add_css_class("preset-btn")
+            btn.set_tooltip_text(f"切换至 {label} 数字变焦")
+            btn.connect("clicked", self._on_zoom_preset_clicked, zval)
+            z_preset_row.append(btn)
+            self._zoom_buttons[zval] = btn
+        zoom_card.append(z_preset_row)
+
+        z_slider_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        z_minus = Gtk.Button(label="−")
+        z_minus.add_css_class("step-btn")
+        z_minus.connect("clicked", self._on_zoom_step_clicked, -ZOOM_STEP)
+        z_slider_row.append(z_minus)
+
+        self._zoom_adj = Gtk.Adjustment(
+            value=initial_zoom,
+            lower=ZOOM_MIN,
+            upper=ZOOM_MAX,
+            step_increment=0.05,
+            page_increment=ZOOM_STEP,
+        )
+        self._zoom_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self._zoom_adj)
+        self._zoom_scale.set_hexpand(True)
+        self._zoom_scale.set_draw_value(False)
+        for _, zval in ZOOM_PRESETS:
+            self._zoom_scale.add_mark(zval, Gtk.PositionType.BOTTOM, None)
+        self._zoom_scale.connect("value-changed", self._on_zoom_scale_changed)
+        z_slider_row.append(self._zoom_scale)
+
+        z_plus = Gtk.Button(label="+")
+        z_plus.add_css_class("step-btn")
+        z_plus.connect("clicked", self._on_zoom_step_clicked, ZOOM_STEP)
+        z_slider_row.append(z_plus)
+        zoom_card.append(z_slider_row)
+        self._update_zoom_ui(initial_zoom)
+
+        # --- Card 2: Rear Camera Auto-Focus (CAF) & Manual Focus ---
+        focus_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
         focus_card.add_css_class("cam-card")
         root.append(focus_card)
 
@@ -288,12 +422,28 @@ class CameraPanelWindow(Adw.ApplicationWindow):
         focus_head.append(self._focus_badge)
         focus_card.append(focus_head)
 
+        af_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        af_row.set_homogeneous(True)
+
+        self._caf_btn = Gtk.ToggleButton(label="连续自动对焦 (CAF)")
+        self._caf_btn.add_css_class("preset-btn")
+        self._caf_btn.set_tooltip_text("画面变化时自动驱动后置音圈马达合焦")
+        self._caf_btn.connect("toggled", self._on_caf_toggled)
+        af_row.append(self._caf_btn)
+
+        self._oneshot_btn = Gtk.Button(label="一键立即对焦")
+        self._oneshot_btn.add_css_class("preset-btn")
+        self._oneshot_btn.set_tooltip_text("立刻触发一次全量对比度扫描对焦并锁定")
+        self._oneshot_btn.connect("clicked", self._on_oneshot_clicked)
+        af_row.append(self._oneshot_btn)
+        focus_card.append(af_row)
+
         preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         preset_row.set_homogeneous(True)
         for label, val in FOCUS_PRESETS:
             btn = Gtk.Button(label=label)
             btn.add_css_class("preset-btn")
-            btn.set_tooltip_text(f"快速对焦至 {label} ({val})")
+            btn.set_tooltip_text(f"手动对焦至 {label} ({val})")
             btn.connect("clicked", self._on_preset_clicked, val)
             preset_row.append(btn)
             self._preset_buttons[val] = btn
@@ -328,10 +478,11 @@ class CameraPanelWindow(Adw.ApplicationWindow):
         slider_row.append(plus_btn)
         focus_card.append(slider_row)
 
-        self._update_preset_highlight(initial_focus)
+        self._sync_caf_button(af_ctrl["mode"] == "caf")
+        self._update_preset_highlight(initial_focus, af_ctrl["mode"] == "manual")
 
-        # --- Card 2: WeChat / QQ / Feishu / Meeting Webcam Switcher ---
-        vcam_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        # --- Card 3: WeChat / QQ / Feishu / Meeting Webcam Switcher ---
+        vcam_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
         vcam_card.add_css_class("cam-card")
         root.append(vcam_card)
 
@@ -372,7 +523,7 @@ class CameraPanelWindow(Adw.ApplicationWindow):
         vcam_card.append(lens_row)
 
         self._vcam_detail = Gtk.Label(
-            label="支持微信 / QQ / 飞书 / 腾讯会议通话中随时热切换",
+            label="支持系统相机与微信 / QQ / 飞书 / 腾讯会议实时变焦与自动对焦",
             xalign=0,
             wrap=True,
         )
@@ -381,17 +532,16 @@ class CameraPanelWindow(Adw.ApplicationWindow):
 
         # Footer tip
         tip = Gtk.Label(
-            label="提示：右键或长按标题栏勾选「总在最前」，可悬浮置顶随时调焦与切镜头",
+            label="提示：右键标题栏勾选「总在最前」，打开系统相机时即可悬浮调节变焦与对焦",
             xalign=0.5,
             wrap=True,
         )
         tip.add_css_class("hint-label")
         root.append(tip)
 
-        # Initialize lens toggle state & start 1s status poll
         self._sync_lens_buttons(read_video20_source())
-        self._poll_vcam_status()
-        self._poll_id = GLib.timeout_add(1000, self._poll_vcam_status)
+        self._poll_status()
+        self._poll_id = GLib.timeout_add(450, self._poll_status)
 
         self.connect("close-request", self._on_close)
 
@@ -400,19 +550,89 @@ class CameraPanelWindow(Adw.ApplicationWindow):
             label_widget.remove_css_class(cls)
         label_widget.add_css_class(kind)
 
-    def _update_preset_highlight(self, val):
+    def _update_zoom_ui(self, z):
+        self._zoom_badge.set_label(format_zoom(z))
+        self._set_badge_style(self._zoom_badge, "status-pill-live" if z > 1.04 else "status-pill")
+        for zval, btn in self._zoom_buttons.items():
+            if abs(z - zval) <= 0.08:
+                btn.add_css_class("suggested-action")
+            else:
+                btn.remove_css_class("suggested-action")
+
+    def _apply_zoom(self, z):
+        z = max(ZOOM_MIN, min(ZOOM_MAX, round(float(z), 2)))
+        self._updating_zoom = True
+        self._zoom_adj.set_value(z)
+        self._updating_zoom = False
+        self._update_zoom_ui(z)
+        try:
+            write_zoom(z)
+        except OSError:
+            pass
+
+    def _on_zoom_preset_clicked(self, _btn, zval):
+        self._apply_zoom(zval)
+
+    def _on_zoom_step_clicked(self, _btn, delta):
+        self._apply_zoom(self._zoom_adj.get_value() + delta)
+
+    def _on_zoom_scale_changed(self, scale):
+        if self._updating_zoom:
+            return
+        z = round(scale.get_value(), 2)
+        self._update_zoom_ui(z)
+        try:
+            write_zoom(z)
+        except OSError:
+            pass
+
+    def _sync_caf_button(self, active):
+        self._updating_af_btn = True
+        self._caf_btn.set_active(active)
+        if active:
+            self._caf_btn.add_css_class("suggested-action")
+        else:
+            self._caf_btn.remove_css_class("suggested-action")
+        self._updating_af_btn = False
+
+    def _on_caf_toggled(self, btn):
+        if self._updating_af_btn:
+            return
+        if btn.get_active():
+            btn.add_css_class("suggested-action")
+            write_af_ctrl(mode="caf", trigger=True)
+            self._update_preset_highlight(int(round(self._adj.get_value())), False)
+            self._focus_badge.set_label("自动对焦中…")
+            self._set_badge_style(self._focus_badge, "status-pill")
+        else:
+            btn.remove_css_class("suggested-action")
+            val = int(round(self._adj.get_value()))
+            write_af_ctrl(mode="manual", manual_pos=val, trigger=False)
+            self._update_preset_highlight(val, True)
+            self._focus_badge.set_label(f"手动 {val}")
+            self._set_badge_style(self._focus_badge, "status-pill")
+
+    def _on_oneshot_clicked(self, _btn):
+        cur = read_af_ctrl()
+        next_mode = "caf" if cur["mode"] == "caf" else "single"
+        write_af_ctrl(mode=next_mode, trigger=True)
+        self._focus_badge.set_label("单次对焦中…")
+        self._set_badge_style(self._focus_badge, "status-pill")
+
+    def _update_preset_highlight(self, val, is_manual):
         for pval, btn in self._preset_buttons.items():
-            if abs(val - pval) <= 15:
+            if is_manual and abs(val - pval) <= 15:
                 btn.add_css_class("suggested-action")
             else:
                 btn.remove_css_class("suggested-action")
 
     def _apply_focus(self, val):
         val = max(FOCUS_MIN, min(FOCUS_MAX, int(round(val))))
+        self._sync_caf_button(False)
         self._updating_scale = True
         self._adj.set_value(val)
         self._updating_scale = False
-        self._update_preset_highlight(val)
+        self._update_preset_highlight(val, True)
         self._worker.submit(val)
 
     def _on_preset_clicked(self, _btn, val):
@@ -425,13 +645,14 @@ class CameraPanelWindow(Adw.ApplicationWindow):
         if self._updating_scale:
             return
         val = int(round(scale.get_value()))
-        self._update_preset_highlight(val)
+        self._sync_caf_button(False)
+        self._update_preset_highlight(val, True)
         self._worker.submit(val)
 
     def _on_focus_result(self, ok, val, err_msg):
         if ok:
             pname = preset_name_for_value(val)
-            txt = f"已对焦 {val} · {pname}" if pname else f"已对焦 {val}"
+            txt = f"手动 {val} · {pname}" if pname else f"手动 {val}"
             self._focus_badge.set_label(txt)
             self._set_badge_style(self._focus_badge, "status-pill-live")
         else:
@@ -457,18 +678,76 @@ class CameraPanelWindow(Adw.ApplicationWindow):
         try:
             write_video20_source(lens)
             self._sync_lens_buttons(lens)
-            self._poll_vcam_status()
+            self._poll_status()
         except OSError as e:
             self._vcam_detail.set_label(f"切换镜头失败：{e}")
 
-    def _poll_vcam_status(self):
+    def _poll_status(self):
+        # 1. Sync external zoom updates (e.g. from top-bar dbr-sysmon)
+        cur_z = read_zoom()
+        if abs(cur_z - self._zoom_adj.get_value()) > 0.04:
+            self._updating_zoom = True
+            self._zoom_adj.set_value(cur_z)
+            self._updating_zoom = False
+            self._update_zoom_ui(cur_z)
+
+        # 2. Sync AF state from native libcamera ISP status (preferred) or relay fallback
+        af_ctrl = read_af_ctrl()
+        is_caf = af_ctrl["mode"] == "caf"
+        if self._caf_btn.get_active() != is_caf:
+            self._sync_caf_button(is_caf)
+
+        now = time.time()
+        isp = read_json(ISP_STATUS_PATH)
+        isp_live = bool(isp and isp.get("streaming") and (now - float(isp.get("updated_at", 0.0))) < 2.5)
+        st = read_json(STATUS_PATH)
+
+        if isp_live and isp.get("has_lens"):
+            af_state = str(isp.get("af_state", "idle"))
+            pos = int(isp.get("focus_pos", self._adj.get_value()))
+            if af_ctrl["mode"] != "manual" and abs(pos - self._adj.get_value()) >= 2:
+                self._updating_scale = True
+                self._adj.set_value(pos)
+                self._updating_scale = False
+            if af_state == "scanning":
+                self._focus_badge.set_label(f"自动对焦中… {pos}")
+                self._set_badge_style(self._focus_badge, "status-pill")
+            elif af_state == "focused":
+                tag = "CAF 合焦" if is_caf else "已合焦"
+                self._focus_badge.set_label(f"{tag} {pos}")
+                self._set_badge_style(self._focus_badge, "status-pill-live")
+            elif af_state == "manual":
+                pname = preset_name_for_value(pos)
+                self._focus_badge.set_label(f"手动 {pos} · {pname}" if pname else f"手动 {pos}")
+                self._set_badge_style(self._focus_badge, "status-pill-live")
+            else:
+                self._focus_badge.set_label(f"就绪 {pos}")
+                self._set_badge_style(self._focus_badge, "status-pill")
+        elif st and st.get("streaming") and st.get("active_lens") == "rear" and st.get("fallback_af_state"):
+            fstate = st.get("fallback_af_state")
+            pos = int(st.get("fallback_focus_pos", self._adj.get_value()))
+            if af_ctrl["mode"] != "manual" and abs(pos - self._adj.get_value()) >= 2:
+                self._updating_scale = True
+                self._adj.set_value(pos)
+                self._updating_scale = False
+            if fstate in ("coarse", "fine"):
+                self._focus_badge.set_label(f"自动对焦中… {pos}")
+                self._set_badge_style(self._focus_badge, "status-pill")
+            elif fstate == "focused":
+                self._focus_badge.set_label(f"已合焦 {pos}")
+                self._set_badge_style(self._focus_badge, "status-pill-live")
+        else:
+            if is_caf:
+                self._focus_badge.set_label("CAF 待命（开后置自动对焦）")
+                self._set_badge_style(self._focus_badge, "status-pill")
+
+        # 3. Sync virtual webcam lens & streaming state
         cur_src = read_video20_source()
         if (cur_src == "rear" and not self._rear_btn.get_active()) or (
             cur_src == "front" and not self._front_btn.get_active()
         ):
             self._sync_lens_buttons(cur_src)
 
-        st = read_relay_status()
         if not st:
             self._vcam_badge.set_label("服务未运行")
             self._set_badge_style(self._vcam_badge, "status-pill-warn")
@@ -483,16 +762,23 @@ class CameraPanelWindow(Adw.ApplicationWindow):
 
         if streaming:
             fps_txt = f" {fps:.0f} fps" if fps >= 1.0 else ""
-            self._vcam_badge.set_label(f"通话中 · {lens_cn}{fps_txt}")
+            z_txt = f" · {format_zoom(cur_z)}" if cur_z > 1.04 else ""
+            self._vcam_badge.set_label(f"通话中 · {lens_cn}{fps_txt}{z_txt}")
             self._set_badge_style(self._vcam_badge, "status-pill-live")
             if active_dev == "/dev/video21":
                 self._vcam_detail.set_label("应用正在直接调用后置虚拟摄像头 (/dev/video21)")
             else:
-                self._vcam_detail.set_label(f"当前输出：{lens_cn}摄像头（点击上方按钮可实时热切换）")
+                self._vcam_detail.set_label(f"当前输出：{lens_cn}摄像头（实时变焦与热切均不中断画面）")
+        elif isp_live:
+            sensor_cn = "后置" if isp.get("has_lens") else "前置"
+            z_txt = f" · {format_zoom(cur_z)}" if cur_z > 1.04 else ""
+            self._vcam_badge.set_label(f"系统相机 · {sensor_cn}{z_txt}")
+            self._set_badge_style(self._vcam_badge, "status-pill-live")
+            self._vcam_detail.set_label("原生 libcamera 软 ISP 已接管自动对焦与全局实时变焦")
         else:
             self._vcam_badge.set_label(f"待机 · 默认{lens_cn}")
             self._set_badge_style(self._vcam_badge, "status-pill")
-            self._vcam_detail.set_label("空闲 0% 占用 · 微信/QQ/飞书/腾讯会议发起视频将自动启用")
+            self._vcam_detail.set_label("空闲 0% 占用 · 系统相机 / 微信 / 会议打开即自动启用")
         return True
 
     def _on_open_camera(self, _btn):

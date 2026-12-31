@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
 """
-HUAWEI MatePad 11 (2023) DBR-W10 - On-Demand PipeWire -> v4l2loopback Relay
+HUAWEI MatePad 11 (2023) DBR-W10 - On-Demand PipeWire -> v4l2loopback Relay (v2.0)
 Exposes standard single-planar YUYV 1280x720@30fps webcams for WeChat, QQ,
 Feishu, Tencent Meeting, Chrome, OBS, etc.:
   - /dev/video20 ("MatePad Front Camera"): defaults to FRONT (hi846), hot-swappable to REAR mid-call
   - /dev/video21 ("MatePad Rear Camera"):  REAR (s5k3l6)
 
-Zero idle CPU / zero camera power when no app is streaming (event-driven via
-v4l2loopback 0.15.x V4L2_EVENT_PRI_CLIENT_USAGE on VIDIOC_STREAMON/STREAMOFF).
+v2.0 enhancements:
+  - Higher native capture resolution (Rear 1920x1080, Front 1600x900) downscaled to
+    1280x720 so 1.5x digital zoom retains near-lossless pixel detail.
+  - Seamless zero-conflict cooperation with patched libcamera 0.7.0 SoftISP native
+    zoom & CDAF (detected via dbr-cam-isp-status.json heartbeat), with automatic
+    built-in GStreamer videocrop live zoom + Y-channel CDAF fallback if stock
+    libcamera is ever restored by an Ubuntu apt upgrade.
+  - Zero idle CPU / zero camera power when no app is streaming (event-driven via
+    v4l2loopback 0.15.x V4L2_EVENT_PRI_CLIENT_USAGE on VIDIOC_STREAMON/STREAMOFF).
 """
 
 import fcntl
+import glob
 import json
 import os
 import re
@@ -18,7 +26,6 @@ import select
 import signal
 import struct
 import subprocess
-import sys
 import threading
 import time
 
@@ -29,11 +36,19 @@ from gi.repository import Gst
 
 Gst.init(None)
 
-WIDTH = 1280
-HEIGHT = 720
+OUT_WIDTH = 1280
+OUT_HEIGHT = 720
 FPS = 30
-BYTES_PER_LINE = WIDTH * 2
-FRAME_SIZE = WIDTH * HEIGHT * 2  # YUYV = 2 bytes/pixel = 1,843,200
+BYTES_PER_LINE = OUT_WIDTH * 2
+FRAME_SIZE = OUT_WIDTH * OUT_HEIGHT * 2  # YUYV = 2 bytes/pixel = 1,843,200
+
+# Capture sizes chosen to stay inside fast 30fps binned sensor modes:
+#   s5k3l6: 2104x1560 -> 1920x1080 (1.5x zoom = 1280x720 1:1 lossless!)
+#   hi846:  1632x1224 -> 1600x900  (1.25x zoom lossless, sharp up to 2x)
+CAPTURE_SIZES = {
+    "rear": (1920, 1080),
+    "front": (1600, 900),
+}
 
 # Verified aarch64 Linux 6.12.0 <linux/videodev2.h> constants
 V4L2_BUF_TYPE_VIDEO_OUTPUT = 2
@@ -46,21 +61,293 @@ VIDIOC_SUBSCRIBE_EVENT = 0x4020565A
 VIDIOC_DQEVENT = 0x80885659
 V4L2_EVENT_PRI_CLIENT_USAGE = 0x10E00001
 V4L2_EVENT_SUB_FL_SEND_INITIAL = 1
+VIDIOC_S_CTRL = 0xC008561C
+V4L2_CID_FOCUS_ABSOLUTE = 0x009A090A
+
+ZOOM_MIN = 1.0
+ZOOM_MAX = 4.0
+FOCUS_MIN = 0
+FOCUS_MAX = 1023
 
 RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 OVERRIDE_PATH = os.path.join(RUNTIME_DIR, "dbr-vcam-video20-source")
+ZOOM_PATH = os.path.join(RUNTIME_DIR, "dbr-cam-zoom")
+AF_CTRL_PATH = os.path.join(RUNTIME_DIR, "dbr-cam-af-ctrl")
+ISP_STATUS_PATH = os.path.join(RUNTIME_DIR, "dbr-cam-isp-status.json")
 STATUS_PATH = os.path.join(RUNTIME_DIR, "dbr-vcam-status.json")
 
 DEV_FRONT = "/dev/video20"
 DEV_REAR = "/dev/video21"
 
 # Neutral dark YUYV standby frame (Y=16, U=128, V=128)
-BLACK_YUYV = b"\x10\x80" * (WIDTH * HEIGHT)
+BLACK_YUYV = b"\x10\x80" * (OUT_WIDTH * OUT_HEIGHT)
+
+# Precomputed center ROI indices in 1280x720 YUY2 (Y bytes are even offsets)
+_AF_X0 = 384
+_AF_X1 = 896
+_AF_Y0 = 216
+_AF_Y1 = 504
+_AF_ROW_STRIDE = OUT_WIDTH * 2
+_AF_ROWS = list(range(_AF_Y0, _AF_Y1, 8))  # 36 rows -> ultra-lightweight (~0.4ms in pure Python)
 
 
 def log(msg):
     ts = time.strftime("%H:%M:%S")
     print(f"[{ts}] dbr-vcam-relay: {msg}", flush=True)
+
+
+def clamp(val, lo, hi):
+    return lo if val < lo else (hi if val > hi else val)
+
+
+def read_zoom_factor():
+    try:
+        raw = open(ZOOM_PATH, "r", encoding="utf-8").read().strip()
+        return clamp(float(raw), ZOOM_MIN, ZOOM_MAX)
+    except Exception:
+        return 1.0
+
+
+def read_af_ctrl():
+    default = {"mode": "caf", "manual_pos": 260, "trigger_seq": 0}
+    try:
+        with open(AF_CTRL_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        mode = str(data.get("mode", "caf")).lower()
+        if mode not in ("caf", "single", "manual"):
+            mode = "caf"
+        pos = int(clamp(int(data.get("manual_pos", 260)), FOCUS_MIN, FOCUS_MAX))
+        seq = int(data.get("trigger_seq", 0))
+        return {"mode": mode, "manual_pos": pos, "trigger_seq": seq}
+    except Exception:
+        return default
+
+
+def read_native_isp_status():
+    """Return native libcamera SoftISP status dict if heartbeat is fresh (<2.5s), else None."""
+    try:
+        with open(ISP_STATUS_PATH, "r", encoding="utf-8") as f:
+            st = json.load(f)
+        if st.get("streaming") and (time.time() - float(st.get("updated_at", 0.0))) < 2.5:
+            return st
+    except Exception:
+        pass
+    return None
+
+
+def find_fp5510_subdev():
+    for name_path in sorted(glob.glob("/sys/class/video4linux/v4l-subdev*/name")):
+        try:
+            name = open(name_path, "r", encoding="utf-8").read().strip()
+            if name.startswith("fp5510"):
+                dev_name = os.path.basename(os.path.dirname(name_path))
+                return f"/dev/{dev_name}"
+        except OSError:
+            continue
+    return None
+
+
+def v4l2_set_focus(dev_path, value):
+    value = int(clamp(value, FOCUS_MIN, FOCUS_MAX))
+    fd = os.open(dev_path, os.O_RDWR)
+    try:
+        buf = bytearray(struct.pack("<Ii", V4L2_CID_FOCUS_ABSOLUTE, value))
+        fcntl.ioctl(fd, VIDIOC_S_CTRL, buf)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def compute_yuy2_focus_score(buf_bytes):
+    """Fast pure-Python normalized Brenner sharpness on center ROI of 1280x720 YUY2."""
+    mv = memoryview(buf_bytes)
+    sharp = 0
+    luma_sum = 0
+    samples = 0
+    x0_off = _AF_X0 * 2
+    x1_off = _AF_X1 * 2
+    for y in _AF_ROWS:
+        base = y * _AF_ROW_STRIDE
+        # Every 4th pixel's Y byte -> step = 8 bytes (64 samples per row * 36 rows = 2304 pts)
+        row_y = mv[base + x0_off : base + x1_off : 8]
+        n = len(row_y)
+        if n < 3:
+            continue
+        p2 = row_y[0]
+        p1 = row_y[1]
+        luma_sum += p2 + p1
+        samples += 2
+        for i in range(2, n):
+            cur = row_y[i]
+            d1 = cur - p1
+            d2 = cur - p2
+            if d1 > 2 or d1 < -2:
+                sharp += d1 * d1
+            if d2 > 2 or d2 < -2:
+                sharp += (d2 * d2) >> 1
+            luma_sum += cur
+            p2 = p1
+            p1 = cur
+        samples += n - 2
+    if samples < 64:
+        return 0.0, 0.0
+    mean_luma = luma_sum / samples
+    denom = (mean_luma + 20.0) * (mean_luma + 20.0)
+    return (sharp / samples) / denom * 1000.0, mean_luma
+
+
+class FallbackCDAF:
+    """Lightweight rear CDAF fallback used ONLY when native libcamera AF is unavailable."""
+
+    COARSE_POSITIONS = [80, 155, 230, 305, 385, 470, 560, 655, 760]
+
+    def __init__(self):
+        self.subdev = None
+        self.state = "idle"  # idle, coarse, fine, focused, manual
+        self.mode = "caf"
+        self.cur_pos = 260
+        self.last_trigger_seq = -1
+        self.wait_frames = 0
+        self.scan_list = []
+        self.scan_idx = 0
+        self.scan_scores = []
+        self.locked_score = 0.0
+        self.locked_luma = 0.0
+        self.ema_score = 0.0
+        self.ema_luma = 0.0
+        self.bad_frames = 0
+        self.cooldown = 0
+        self.last_score = 0.0
+        self._startup_frames = 0
+
+    def reset_for_stream(self):
+        self.subdev = find_fp5510_subdev()
+        self.state = "idle"
+        self.wait_frames = 0
+        self.scan_list = []
+        self.scan_scores = []
+        self.bad_frames = 0
+        self.cooldown = 0
+        self._startup_frames = 0
+
+    def _move(self, pos):
+        pos = int(clamp(round(pos), FOCUS_MIN, FOCUS_MAX))
+        self.cur_pos = pos
+        if self.subdev:
+            v4l2_set_focus(self.subdev, pos)
+
+    def _start_coarse(self):
+        positions = list(self.COARSE_POSITIONS)
+        if abs(self.cur_pos - positions[-1]) < abs(self.cur_pos - positions[0]):
+            positions.reverse()
+        self.scan_list = positions
+        self.scan_idx = 0
+        self.scan_scores = []
+        self.state = "coarse"
+        self._move(self.scan_list[0])
+        self.wait_frames = 2
+
+    def _start_fine(self, center):
+        pts = [int(clamp(center + d, 40, 920)) for d in (-66, -44, -22, 0, 22, 44, 66)]
+        dedup = []
+        for p in pts:
+            if not dedup or dedup[-1] != p:
+                dedup.append(p)
+        self.scan_list = dedup
+        self.scan_idx = 0
+        self.scan_scores = []
+        self.state = "fine"
+        self._move(self.scan_list[0])
+        self.wait_frames = 2
+
+    def step(self, buf_bytes, ctrl):
+        if not self.subdev:
+            self.subdev = find_fp5510_subdev()
+            if not self.subdev:
+                return
+
+        mode = ctrl["mode"]
+        seq = ctrl["trigger_seq"]
+        triggered = self.last_trigger_seq >= 0 and seq != self.last_trigger_seq
+        self.last_trigger_seq = seq
+
+        if mode == "manual" and not triggered:
+            if self.state != "manual" or ctrl["manual_pos"] != self.cur_pos:
+                self.mode = "manual"
+                self.state = "manual"
+                self._move(ctrl["manual_pos"])
+            return
+
+        self.mode = mode
+        if triggered:
+            self._start_coarse()
+            return
+
+        if self.state == "idle" or self.state == "manual":
+            self._startup_frames += 1
+            if self._startup_frames >= 5:
+                self._start_coarse()
+            return
+
+        if self.wait_frames > 0:
+            self.wait_frames -= 1
+            return
+
+        score, luma = compute_yuy2_focus_score(buf_bytes)
+        self.last_score = score
+
+        if self.state in ("coarse", "fine"):
+            self.scan_scores.append((self.scan_list[self.scan_idx], score))
+            self.scan_idx += 1
+            if self.scan_idx < len(self.scan_list):
+                self._move(self.scan_list[self.scan_idx])
+                self.wait_frames = 2
+                return
+
+            best_i = max(range(len(self.scan_scores)), key=lambda i: self.scan_scores[i][1])
+            best_pos, best_sc = self.scan_scores[best_i]
+            if self.state == "coarse":
+                self._start_fine(best_pos)
+            else:
+                final_pos = best_pos
+                if 0 < best_i < len(self.scan_scores) - 1:
+                    p0, s0 = self.scan_scores[best_i - 1]
+                    p1, s1 = self.scan_scores[best_i]
+                    p2, s2 = self.scan_scores[best_i + 1]
+                    denom = 2.0 * (s0 - 2.0 * s1 + s2)
+                    if abs(denom) > 1e-6:
+                        delta = (s0 - s2) / denom
+                        if -0.75 <= delta <= 0.75:
+                            final_pos = int(round(p1 + delta * (p2 - p1)))
+                self._move(final_pos)
+                self.locked_score = max(best_sc, 1e-3)
+                self.locked_luma = luma
+                self.ema_score = best_sc
+                self.ema_luma = luma
+                self.bad_frames = 0
+                self.cooldown = 18
+                self.state = "focused"
+            return
+
+        if self.state == "focused" and self.mode == "caf":
+            self.ema_score = 0.75 * self.ema_score + 0.25 * score
+            self.ema_luma = 0.75 * self.ema_luma + 0.25 * luma
+            if self.cooldown > 0:
+                self.cooldown -= 1
+                return
+            if luma < 8.0:
+                return
+            drop = self.ema_score < self.locked_score * 0.78
+            jump = self.ema_score > self.locked_score * 1.38
+            luma_shift = abs(self.ema_luma - self.locked_luma) > max(18.0, self.locked_luma * 0.28)
+            if drop or jump or luma_shift:
+                self.bad_frames += 1
+                if self.bad_frames >= 5:
+                    self._start_coarse()
+            else:
+                self.bad_frames = 0
 
 
 def setup_v4l2_output(dev_path):
@@ -72,14 +359,12 @@ def setup_v4l2_output(dev_path):
     # struct v4l2_format (208 bytes on aarch64; fmt.pix starts at offset 8)
     fmt = bytearray(208)
     struct.pack_into("<I", fmt, 0, V4L2_BUF_TYPE_VIDEO_OUTPUT)
-    # struct v4l2_pix_format at offset 8:
-    # width, height, pixelformat, field, bytesperline, sizeimage, colorspace
     struct.pack_into(
         "<IIIIIII",
         fmt,
         8,
-        WIDTH,
-        HEIGHT,
+        OUT_WIDTH,
+        OUT_HEIGHT,
         V4L2_PIX_FMT_YUYV,
         V4L2_FIELD_NONE,
         BYTES_PER_LINE,
@@ -97,16 +382,13 @@ def setup_v4l2_output(dev_path):
     except OSError as e:
         log(f"WARN {dev_path} VIDIOC_S_PARM: {e}")
 
-    # Write 1 initial frame -> activates OUTPUT stream token so exclusive_caps=1
-    # immediately exposes V4L2_CAP_VIDEO_CAPTURE + 1280x720 YUYV to all apps
     written = os.write(fd, BLACK_YUYV)
     if written != FRAME_SIZE:
         log(f"WARN {dev_path} initial write returned {written}")
 
-    # Subscribe to client usage events (fires on capture STREAMON/STREAMOFF/close)
     sub = struct.pack("<III5I", V4L2_EVENT_PRI_CLIENT_USAGE, 0, V4L2_EVENT_SUB_FL_SEND_INITIAL, 0, 0, 0, 0, 0)
     fcntl.ioctl(fd, VIDIOC_SUBSCRIBE_EVENT, sub)
-    log(f"Initialized {dev_path} ({WIDTH}x{HEIGHT} YUYV@{FPS}fps, fd={fd})")
+    log(f"Initialized {dev_path} ({OUT_WIDTH}x{OUT_HEIGHT} YUYV@{FPS}fps, fd={fd})")
     return fd
 
 
@@ -125,7 +407,6 @@ def discover_pipewire_cameras():
                     nodes["rear"] = name
     except Exception as e:
         log(f"WARN pw-cli discovery failed: {e}")
-    # Fallback to known DBR-W10 SM8250 CCI paths
     nodes.setdefault("front", "libcamera_input._base_soc_0_cci_ac50000_i2c-bus_0_camera_21")
     nodes.setdefault("rear", "libcamera_input._base_soc_0_cci_ac4f000_i2c-bus_0_camera_2d")
     return nodes
@@ -136,8 +417,6 @@ def read_video20_source():
         val = open(OVERRIDE_PATH, "r", encoding="utf-8").read().strip().lower()
         if val in ("front", "rear"):
             return val
-    except FileNotFoundError:
-        pass
     except Exception:
         pass
     return "front"
@@ -151,8 +430,16 @@ class VirtualCamRelay:
         self.clients = {DEV_FRONT: 0, DEV_REAR: 0}
         self.active_dev = None
         self.active_lens = None  # "front" or "rear"
+        self.cap_w = OUT_WIDTH
+        self.cap_h = OUT_HEIGHT
         self.pipeline = None
+        self.crop_elem = None
         self.video20_source = read_video20_source()
+        self.zoom = read_zoom_factor()
+        self._applied_crop = (0, 0, 0, 0)
+        self.native_zoom_active = False
+        self.native_af_active = False
+        self.fallback_af = FallbackCDAF()
         self.frame_count = 0
         self.last_fps = 0.0
         self._fps_t0 = 0.0
@@ -167,6 +454,12 @@ class VirtualCamRelay:
             "clients": dict(self.clients),
             "streaming": self.pipeline is not None,
             "fps": round(self.last_fps, 1),
+            "zoom": round(self.zoom, 2),
+            "capture_size": [self.cap_w, self.cap_h],
+            "native_zoom": self.native_zoom_active,
+            "native_af": self.native_af_active,
+            "fallback_af_state": self.fallback_af.state if (self.active_lens == "rear" and not self.native_af_active) else None,
+            "fallback_focus_pos": self.fallback_af.cur_pos if (self.active_lens == "rear" and not self.native_af_active) else None,
             "updated_at": time.time(),
         }
         tmp = STATUS_PATH + ".tmp"
@@ -177,6 +470,32 @@ class VirtualCamRelay:
         except Exception:
             pass
 
+    def _apply_crop_locked(self):
+        """Update GStreamer videocrop live (0 when native libcamera zoom is handling zoom)."""
+        if self.crop_elem is None:
+            return
+        isp = read_native_isp_status()
+        self.native_zoom_active = bool(isp and isp.get("native_zoom"))
+        self.native_af_active = bool(isp and isp.get("native_af"))
+        self.zoom = read_zoom_factor()
+
+        if self.native_zoom_active or self.zoom <= 1.005:
+            target = (0, 0, 0, 0)
+        else:
+            cw = max(64, int(round(self.cap_w / self.zoom)) & ~1)
+            ch = max(36, int(round(self.cap_h / self.zoom)) & ~1)
+            lr = max(0, (self.cap_w - cw) // 2)
+            tb = max(0, (self.cap_h - ch) // 2)
+            target = (tb, tb, lr, lr)
+
+        if target != self._applied_crop:
+            top, bottom, left, right = target
+            self.crop_elem.set_property("top", top)
+            self.crop_elem.set_property("bottom", bottom)
+            self.crop_elem.set_property("left", left)
+            self.crop_elem.set_property("right", right)
+            self._applied_crop = target
+
     def _stop_pipeline_locked(self):
         if self.pipeline is not None:
             dev_to_clear = self.active_dev
@@ -186,38 +505,46 @@ class VirtualCamRelay:
             except Exception as e:
                 log(f"WARN stopping pipeline: {e}")
             self.pipeline = None
+            self.crop_elem = None
             self.active_dev = None
             self.active_lens = None
+            self._applied_crop = (0, 0, 0, 0)
             self.last_fps = 0.0
-            # Clear stale frame from loopback ring buffer for privacy/clean next start
             if dev_to_clear and dev_to_clear in self.fds:
                 try:
                     os.write(self.fds[dev_to_clear], BLACK_YUYV)
                 except OSError:
                     pass
-            # Brief settle for qcom-camss / CCI before another camera starts
             time.sleep(0.25)
 
     def _start_pipeline_locked(self, dev_path, lens):
         nodes = discover_pipewire_cameras()
         target = nodes[lens]
         out_fd = self.fds[dev_path]
+        cap_w, cap_h = CAPTURE_SIZES.get(lens, (OUT_WIDTH, OUT_HEIGHT))
+        self.cap_w, self.cap_h = cap_w, cap_h
 
         desc = (
             f"pipewiresrc target-object={target} do-timestamp=true ! "
-            f"video/x-raw,format=BGRx,width={WIDTH},height={HEIGHT} ! "
+            f"video/x-raw,format=BGRx,width={cap_w},height={cap_h} ! "
             f"videoflip video-direction=auto ! "
+            f"videocrop name=crop top=0 bottom=0 left=0 right=0 ! "
+            f"videoscale method=1 ! "
             f"videoconvert n-threads=2 ! "
-            f"video/x-raw,format=YUY2,width={WIDTH},height={HEIGHT} ! "
+            f"video/x-raw,format=YUY2,width={OUT_WIDTH},height={OUT_HEIGHT} ! "
             f"appsink name=sink emit-signals=true drop=true max-buffers=2 sync=false"
         )
-        log(f"Starting PipeWire relay: {lens} ({target}) -> {dev_path}")
+        log(f"Starting PipeWire relay: {lens} ({cap_w}x{cap_h} -> {OUT_WIDTH}x{OUT_HEIGHT}, {target}) -> {dev_path}")
         pipe = Gst.parse_launch(desc)
         sink = pipe.get_by_name("sink")
+        self.crop_elem = pipe.get_by_name("crop")
+        self._applied_crop = (0, 0, 0, 0)
+        self.fallback_af.reset_for_stream()
 
         self.frame_count = 0
         self._fps_t0 = time.monotonic()
         self._fps_n0 = 0
+        last_af_check = [0.0]
 
         def on_new_sample(appsink):
             sample = appsink.emit("pull-sample")
@@ -236,6 +563,10 @@ class VirtualCamRelay:
                             self.last_fps = (self.frame_count - self._fps_n0) / dt
                             self._fps_t0 = now
                             self._fps_n0 = self.frame_count
+                        # Fallback CDAF ONLY if rear lens AND native libcamera AF is absent
+                        if lens == "rear" and not self.native_af_active and (now - last_af_check[0]) >= 0.03:
+                            last_af_check[0] = now
+                            self.fallback_af.step(info.data, read_af_ctrl())
                 except OSError:
                     pass
                 finally:
@@ -243,10 +574,12 @@ class VirtualCamRelay:
             return Gst.FlowReturn.OK
 
         sink.connect("new-sample", on_new_sample)
+        self._apply_crop_locked()
         ret = pipe.set_state(Gst.State.PLAYING)
         if ret == Gst.StateChangeReturn.FAILURE:
             log(f"ERROR failed to start GStreamer pipeline for {lens}")
             pipe.set_state(Gst.State.NULL)
+            self.crop_elem = None
             return False
 
         self.pipeline = pipe
@@ -257,7 +590,7 @@ class VirtualCamRelay:
     def reconcile(self):
         with self.lock:
             self.video20_source = read_video20_source()
-            # Decide desired (dev_path, lens)
+            self.zoom = read_zoom_factor()
             desired_dev = None
             desired_lens = None
             if self.clients.get(DEV_FRONT, 0) > 0:
@@ -275,13 +608,17 @@ class VirtualCamRelay:
                     if self.pipeline is not None:
                         self._stop_pipeline_locked()
                     self._start_pipeline_locked(desired_dev, desired_lens)
+                else:
+                    self._apply_crop_locked()
 
             self.write_status()
 
     def _bus_watch_loop(self):
-        """Watch active GStreamer bus for errors/EOS and auto-recover if needed."""
+        """Watch active GStreamer bus for errors/EOS, live zoom updates, and lens changes."""
+        tick = 0
         while self.running:
-            time.sleep(0.3)
+            time.sleep(0.15)
+            tick += 1
             need_restart = False
             with self.lock:
                 pipe = self.pipeline
@@ -292,7 +629,7 @@ class VirtualCamRelay:
                         if msg is None:
                             break
                         if msg.type == Gst.MessageType.ERROR:
-                            err, dbg = msg.parse_error()
+                            err, _dbg = msg.parse_error()
                             log(f"GStreamer ERROR on {self.active_lens}: {err}")
                             need_restart = True
                             break
@@ -300,7 +637,9 @@ class VirtualCamRelay:
                             log(f"GStreamer EOS on {self.active_lens}")
                             need_restart = True
                             break
-                # Also detect changes to override file even without SIGUSR1
+                    self._apply_crop_locked()
+                    if tick % 4 == 0:
+                        self.write_status()
                 cur_override = read_video20_source()
                 if cur_override != self.video20_source:
                     need_restart = True
@@ -309,21 +648,33 @@ class VirtualCamRelay:
                     if self.pipeline is not None and (
                         read_video20_source() == self.video20_source
                     ):
-                        # Real pipeline error -> stop so reconcile restarts cleanly
                         self._stop_pipeline_locked()
                 self.reconcile()
 
     def run(self):
-        # Ensure default override file exists with "front"
+        os.makedirs(RUNTIME_DIR, exist_ok=True)
         if not os.path.exists(OVERRIDE_PATH):
             try:
                 with open(OVERRIDE_PATH, "w", encoding="utf-8") as f:
                     f.write("front\n")
             except Exception:
                 pass
-        self.video20_source = read_video20_source()
+        if not os.path.exists(ZOOM_PATH):
+            try:
+                with open(ZOOM_PATH, "w", encoding="utf-8") as f:
+                    f.write("1.00\n")
+            except Exception:
+                pass
+        if not os.path.exists(AF_CTRL_PATH):
+            try:
+                with open(AF_CTRL_PATH, "w", encoding="utf-8") as f:
+                    json.dump({"mode": "caf", "manual_pos": 260, "trigger_seq": 0}, f)
+            except Exception:
+                pass
 
-        # Wait up to 10s for /dev/video20 & /dev/video21 to appear
+        self.video20_source = read_video20_source()
+        self.zoom = read_zoom_factor()
+
         for _ in range(50):
             if os.path.exists(DEV_FRONT) and os.path.exists(DEV_REAR):
                 break
@@ -339,7 +690,7 @@ class VirtualCamRelay:
             fd_to_dev[fd] = dev
 
         def on_sigusr1(signum, frame):
-            log("Received SIGUSR1 -> reconciling camera source")
+            log("Received SIGUSR1 -> reconciling camera source / zoom")
             self._resync_event.set()
 
         def on_sigterm(signum, frame):
@@ -354,11 +705,11 @@ class VirtualCamRelay:
         watcher = threading.Thread(target=self._bus_watch_loop, daemon=True)
         watcher.start()
         self.write_status()
-        log("Ready (idle, 0% CPU until an app starts streaming /dev/video20 or /dev/video21)")
+        log("Ready v2.0 (idle, 0% CPU until an app starts streaming /dev/video20 or /dev/video21)")
 
         try:
             while self.running:
-                events = poller.poll(300)  # 300ms timeout so signals are prompt
+                events = poller.poll(300)
                 changed = False
                 for fd, mask in events:
                     if mask & select.POLLPRI:
