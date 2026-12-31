@@ -1,4 +1,4 @@
-# DBR-W10 完整摄像头栈修复说明（v1.0.2）
+# DBR-W10 完整摄像头栈修复说明（v1.1.0）
 
 本目录包含华为 MatePad 11 (2023) 柔光版（`DBR-W10` / `SM8250`）在主线 Linux `6.12.0` + Ubuntu `26.04.1 LTS`（`libcamera 0.7.0`）上打通前后双摄日常可用体验的三层修复源码与补丁：
 
@@ -11,7 +11,7 @@
 | `camss-video-runtime-pm-prepare-streaming.patch` | `qcom-camss.ko` | 反向移植主线上游修复：将 `v4l2_pipeline_pm_get()` / `v4l2_pipeline_pm_put()` 从 `video_open()` / `video_release()` 迁至 `vb2_ops.prepare_streaming()` / `unprepare_streaming()`；解决 PipeWire/WirePlumber 常驻打开 `/dev/video0` 时 `ac6a000.camss`（`titan_top_gdsc`、`ife_0_gdsc`、`vreg_l5a_0p88`、`vreg_l9a_1p2` 与 4 条 MNOC 总线）24 小时不休眠的问题，实现闲置 `100.0% suspended`、开流即醒、停流秒睡（**注**：SM8250 下 `qcom-camss` 因 `csiphy0` 设备树 `LEVEL_HIGH` 与驱动 `IRQF_TRIGGER_RISING` 存在二次探测冲突，替换 `.ko` 后需**重启生效**，勿用 `modprobe -r` 热卸载） |
 | `s5k3l6-rotation-param.patch` | `s5k3l6.ko` | 新增 `rotation` 模块参数（默认 `180`），配合 `drivers/front-cam/hi846.c` 的 `rotation` 参数（默认 `0`）和 `/etc/modprobe.d/99-dbr-camera-rotation.conf` 解决横屏预览方向与后置上下倒置，无需重刷 DTB |
 
-> 预编译的 5 个 `.ko` 模块（含 `v4l2loopback.ko`）已打包在 Release `v1.0.2` 的 `dbr-w10-camera-modules-6.12.0.tar.gz` 中。
+> 预编译的摄像头相关 `.ko` 模块（含 `v4l2loopback.ko`、`fp5510.ko`、`i2c-qcom-cci.ko`、`qcom-camss.ko`、`camcc-sm8250.ko`）均已整合打包在 Release `v1.1.0` 的 `dbr-w10-all-extra-modules-6.12.0-v1.1.0.tar.gz` 中。
 
 ## 2. `libcamera 0.7.0` SoftISP 偏色与崩溃补丁（`libcamera-patch/`）
 
@@ -22,7 +22,7 @@
 3. **逆光场景墙面/肤色偏绿**：在 `SwStatsCpu` 与 `Awb::process()` 中过滤已饱和像素（`>= 240 * div`）并单独统计 `awbPixelCount`，避免强光窗口拉偏自动白平衡。
 4. **首帧 `SIGABRT` 闪退**：在 `SoftwareIsp` 构造函数中初始化 `debayerParams_` 默认值，消除未初始化参数触发 LUT 越界的问题。
 
-> 针对 Ubuntu 26.04 `libcamera 0.7.0-1ubuntu2` 重新签名编译的 `libcamera.so.0.7.0` + `ipa_soft_simple.so` + `.sign` 已打包在 Release `v1.0.2` 的 `dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz` 中。
+> 针对 Ubuntu 26.04 `libcamera 0.7.0-1ubuntu2` 重新签名编译的 `libcamera.so.0.7.0` + `ipa_soft_simple.so` + `.sign` 已打包在 Release `v1.1.0` 的 `dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz` 中。
 
 ## 3. 微信 / QQ / 飞书 / 腾讯会议通用虚拟摄像头与「相机助手」
 

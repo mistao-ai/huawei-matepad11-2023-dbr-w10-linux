@@ -371,10 +371,10 @@ class PenChargerDaemon:
                 log.warning("System D-Bus connect failed: %s", e)
                 return
 
-            def take_inhibit():
+            def take_inhibit(retries_left=5):
                 with self._inhibit_lock:
                     if self._inhibit_fd is not None:
-                        return
+                        return False
                     try:
                         res, fd_list = bus.call_with_unix_fd_list_sync(
                             "org.freedesktop.login1",
@@ -397,7 +397,12 @@ class PenChargerDaemon:
                         self._inhibit_fd = fd_list.steal_fds()[idx]
                         log.info("Acquired logind sleep delay inhibitor (fd=%d)", self._inhibit_fd)
                     except Exception as e:
-                        log.warning("Failed to acquire sleep inhibitor: %s", e)
+                        if retries_left > 0 and "OperationInProgress" in str(e):
+                            log.info("logind sleep transition still finishing; retrying inhibitor in 2s (%d left)", retries_left)
+                            GLib.timeout_add_seconds(2, lambda: take_inhibit(retries_left - 1))
+                        else:
+                            log.warning("Failed to acquire sleep inhibitor: %s", e)
+                return False
 
             def release_inhibit():
                 with self._inhibit_lock:

@@ -13,6 +13,7 @@
 #>
 [CmdletBinding()]
 param(
+    [string]$FitFile = "",
     [switch]$DryRun,
     [switch]$SkipShaCheck,
     [switch]$KernelOnly,
@@ -21,7 +22,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 if ($Help) {
-    Write-Host "用法: powershell -ExecutionPolicy Bypass -File .\scripts\windows\03_fastboot_flash_image.ps1 [-DryRun] [-KernelOnly] [-SkipShaCheck]"
+    Write-Host "用法: powershell -ExecutionPolicy Bypass -File .\scripts\windows\03_fastboot_flash_image.ps1 [-FitFile <path>] [-DryRun] [-KernelOnly] [-SkipShaCheck]"
     exit 0
 }
 
@@ -102,17 +103,46 @@ function Test-Has9008Device {
 }
 
 $Root = Get-BundleRoot -ScriptPath $MyInvocation.MyCommand.Path
-$ImgDir = Join-Path $Root "images"
-if (-not (Test-Path -LiteralPath $ImgDir)) {
-    $relDir = Join-Path $Root "release-v1.0.4"
-    if (Test-Path -LiteralPath $relDir) { $ImgDir = $relDir } else { $ImgDir = $Root }
+$ImgDir = $null
+foreach ($cand in @(
+    (Join-Path $Root "release-v1.1.0"),
+    (Join-Path $Root "images"),
+    (Join-Path $Root "release-v1.0.4"),
+    $Root
+)) {
+    if (Test-Path -LiteralPath $cand) {
+        if ((Test-Path -LiteralPath (Join-Path $cand "dbr-w10-phase3c-s2idle.itb")) -or
+            (Test-Path -LiteralPath (Join-Path $cand "dbr-w10-fcam-memfix.itb")) -or
+            (Test-Path -LiteralPath (Join-Path $cand "SHA256SUMS-v1.1.0.txt"))) {
+            $ImgDir = $cand
+            break
+        }
+    }
+}
+if (-not $ImgDir) {
+    $ImgDir = Join-Path $Root "release-v1.1.0"
+    if (-not (Test-Path -LiteralPath $ImgDir)) { $ImgDir = $Root }
 }
 
-$FitPath = Join-Path $ImgDir "dbr-w10-fcam-memfix.itb"
+$FitV110 = Join-Path $ImgDir "dbr-w10-phase3c-s2idle.itb"
+$FitLegacy = Join-Path $ImgDir "dbr-w10-fcam-memfix.itb"
+if ($FitFile) {
+    $FitPath = $FitFile
+} elseif (Test-Path -LiteralPath $FitV110) {
+    $FitPath = $FitV110
+} elseif (Test-Path -LiteralPath $FitLegacy) {
+    $FitPath = $FitLegacy
+} else {
+    $FitPath = $FitV110
+}
+
 $SimgZst = Join-Path $ImgDir "dbr-w10-190-ubuntu26.04-v1.0.4-userdata.simg.zst"
 $SimgRaw = Join-Path $ImgDir "dbr-w10-190-ubuntu26.04-v1.0.4-userdata.simg"
 
-$ExpectedFitSha = "4e00b270e66e274f658b334795af6df6fe417934ece59bcd1a950dd640ba9370"
+$KnownFitShas = @{
+    "dbr-w10-phase3c-s2idle.itb" = "0187dab2a4c796db99d1b1a6ae11e876e7b61e921920fe9e8e34fe9febb06561"
+    "dbr-w10-fcam-memfix.itb"    = "4e00b270e66e274f658b334795af6df6fe417934ece59bcd1a950dd640ba9370"
+}
 $ExpectedSimgZstSha = "6f66906ff8653780650c9a16866d45b91ba86051348dd99c72fdd07d77133586"
 $MaxReserved3Bytes = 25165824
 
@@ -133,7 +163,7 @@ Write-Host "[OK] fastboot -> $fb"
 
 # 1. Verify FIT kernel image
 if (-not (Test-Path -LiteralPath $FitPath)) {
-    Write-Error "未找到稳定版 FIT 内核: $FitPath"
+    Write-Error "未找到 FIT 内核镜像: $FitPath（请下载 Release v1.1.0 的 dbr-w10-phase3c-s2idle.itb 放入 release-v1.1.0\ 或通过 -FitFile 指定）"
     exit 1
 }
 $fitSize = (Get-Item -LiteralPath $FitPath).Length
@@ -142,12 +172,17 @@ if ($fitSize -gt $MaxReserved3Bytes) {
     exit 1
 }
 if (-not $SkipShaCheck) {
+    $fitName = Split-Path -Leaf $FitPath
     $fitSha = Get-FileSha256Lower -Path $FitPath
-    if ($fitSha -ne $ExpectedFitSha) {
-        Write-Error "dbr-w10-fcam-memfix.itb SHA-256 不匹配! 实际: $fitSha"
-        exit 1
+    if ($KnownFitShas.ContainsKey($fitName)) {
+        if ($fitSha -ne $KnownFitShas[$fitName]) {
+            Write-Error "$fitName SHA-256 不匹配! 期望: $($KnownFitShas[$fitName]) 实际: $fitSha"
+            exit 1
+        }
+        Write-Host "[OK] FIT 内核校验通过: $fitName ($fitSize B, <= 24 MiB)"
+    } else {
+        Write-Warning "自定义 FIT 文件 $fitName（未在内置 SHA 表中，大小 $fitSize B <= 24 MiB，SHA-256: $fitSha）"
     }
-    Write-Host "[OK] FIT 内核校验通过 ($fitSize B, <= 24 MiB)"
 }
 
 # 2. Prepare & verify userdata sparse image (unless -KernelOnly)
@@ -232,6 +267,7 @@ Write-Host "`n已检测到 Fastboot 设备:"
 Write-Host $fbDevs
 
 Write-Host "`n=========================================================="
+Write-Host " ⚠️  安全提醒：刷写前请务必先将华为 M-Pencil 从侧边磁吸位取下放一边！"
 Write-Host " ⚠️  即将向平板写入以下分区（不会触碰 boot / xbl / abl / recovery）："
 Write-Host "   1) reserved3 <- $FitPath"
 if (-not $KernelOnly) {

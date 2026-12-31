@@ -91,6 +91,7 @@ fi
 
 echo ""
 echo "=================================================="
+echo " ⚠️  安全提醒：写回分区前请先将华为 M-Pencil 从磁吸充电位取下！"
 echo " 即将把以下原厂备份写回设备（恢复 HarmonyOS 启动；原厂 boot 未改动）："
 echo "   1) LUN4 / abl             <- $ABL_BAK"
 echo "   2) LUN0 / recovery        <- $REC_BAK"

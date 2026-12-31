@@ -152,15 +152,15 @@ if ($fb) {
 
 Write-Host "`n[3/4] 校验 firmware\ 9008 引导文件（如已自行放置）..."
 $fwChecks = @(
-    @{ Rel = "firmware\dbyprog_emmc_firehose"; Size = 697648; Shas = @("a0e08a0a26b1356e04fb3b3097c70237a2e3e0861dbd1a99cafbab4f5adc7c9d", "a7c79dc1df847dacfb797d488f48d8655b8a2ed654f79b15293dcec68f8ac9d6") },
-    @{ Rel = "firmware\abl_hw865870unlock.elf"; Size = 602112; Shas = @("552e96d2565627563b7f2b072f720efd048abdf11fa050959aec55e7d3f0b79d") }
+    @{ Rel = "firmware\dbyprog_emmc_firehose"; Sizes = @(697648, 697840); Shas = @("a0e08a0a26b1356e04fb3b3097c70237a2e3e0861dbd1a99cafbab4f5adc7c9d", "a7c79dc1df847dacfb797d488f48d8655b8a2ed654f79b15293dcec68f8ac9d6") },
+    @{ Rel = "firmware\abl_hw865870unlock.elf"; Sizes = @(602112); Shas = @("552e96d2565627563b7f2b072f720efd048abdf11fa050959aec55e7d3f0b79d") }
 )
 foreach ($item in $fwChecks) {
     $full = Join-Path $Root $item.Rel
     if (Test-Path -LiteralPath $full) {
         $sz = (Get-Item -LiteralPath $full).Length
         $sha = Get-FileSha256Lower -Path $full
-        if ($sz -eq $item.Size -and ($item.Shas -contains $sha)) {
+        if (($item.Sizes -contains $sz) -and ($item.Shas -contains $sha)) {
             Write-Host "  [OK]   $($item.Rel) ($sz B, SHA-256 匹配)"
         } else {
             Write-Host "  [FAIL] $($item.Rel) 校验不匹配! 实际: $sz B / $sha" -ForegroundColor Red
@@ -170,15 +170,24 @@ foreach ($item in $fwChecks) {
     }
 }
 
-Write-Host "`n[4/4] 校验本目录镜像清单（SHA256SUMS.txt）..."
-$shaFile = Join-Path $Root "SHA256SUMS.txt"
-if (Test-Path -LiteralPath $shaFile) {
+Write-Host "`n[4/4] 校验 Release / 镜像哈希清单（SHA256SUMS-v1.1.0.txt 或 SHA256SUMS.txt）..."
+$shaFile = $null
+foreach ($cand in @(
+    (Join-Path $Root "release-v1.1.0\SHA256SUMS-v1.1.0.txt"),
+    (Join-Path $Root "SHA256SUMS-v1.1.0.txt"),
+    (Join-Path $Root "SHA256SUMS.txt")
+)) {
+    if (Test-Path -LiteralPath $cand) { $shaFile = $cand; break }
+}
+if ($shaFile) {
+    $shaBaseDir = Split-Path -Parent $shaFile
+    Write-Host "  使用清单: $shaFile"
     $okCnt = 0; $missCnt = 0; $failCnt = 0
     foreach ($line in (Get-Content -LiteralPath $shaFile -Encoding UTF8)) {
         if ($line -match '^\s*([0-9a-fA-F]{64})\s+(.+?)\s*$') {
             $expect = $Matches[1].ToLowerInvariant()
             $rel = $Matches[2].Trim() -replace '/', '\'
-            $fp = Join-Path $Root $rel
+            $fp = Join-Path $shaBaseDir $rel
             if (-not (Test-Path -LiteralPath $fp)) {
                 Write-Host "  [MISS] $rel"
                 $missCnt++
@@ -197,7 +206,7 @@ if (Test-Path -LiteralPath $shaFile) {
     Write-Host "  汇总: 通过 $okCnt, 缺失 $missCnt, 失败 $failCnt"
     if ($failCnt -gt 0) { exit 1 }
 } else {
-    Write-Host "  [INFO] 未找到根目录 SHA256SUMS.txt"
+    Write-Host "  [INFO] 未找到 release-v1.1.0\SHA256SUMS-v1.1.0.txt 或根目录 SHA256SUMS.txt"
 }
 
 Write-Host "`n自检完成。"

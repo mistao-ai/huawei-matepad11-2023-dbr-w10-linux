@@ -8,7 +8,7 @@
    - 必须先运行 `./scripts/01_edl_probe_and_backup.sh probe`（只读探测），通过后再运行 `./scripts/01_edl_probe_and_backup.sh backup`（全量备份并自动校验 `SHA256SUMS.txt`），至少确保原厂 `abl`、`boot`、`dtbo`、`recovery`、`recovery_vbmeta`、`misc`、`oeminfo`、`persist`、`modem` 已安全落盘并通过 SHA-256 校验。
 2. **严禁覆盖 `boot` 分区刷入 Linux 内核！**
    - 实机已核实唯一事实：`recovery`（`sda19`）存放封装后的 U-Boot，`misc`（`sda4`）置 `boot-recovery`，`boot`（`sde9`）全程保留原厂 HarmonyOS 内核未动；`boot`、`abl`、`xbl` 等底层分区严禁随意覆写；
-   - Linux FIT 内核镜像（`dbr-w10-fcam-memfix.itb`）**只能写入 `/dev/disk/by-partlabel/reserved3`（`sda13`，上限 `25,165,824` 字节 = 24 MiB）**。
+   - Linux FIT 内核镜像（`dbr-w10-phase3c-s2idle.itb`）**只能写入 `/dev/disk/by-partlabel/reserved3`（`sda13`，上限 `25,165,824` 字节 = 24 MiB）**。
    - 写入 `reserved3`（或 `recovery`）前必须确认镜像大小在分区上限内且取得用户明确确认，写入后必须回读前 `$SIZE` 字节比对 SHA-256 完全一致再重启。
    - **硬件按键与 9008 实测手法（DBR-W10 · HarmonyOS 4.3 亲测）**：
      - **进 9008 工程模式**：插好 9008 工程线 → 鸿蒙 4.3 系统点击「重启」→ 在**灭屏一瞬间按住 9008 按钮 6–10 秒**确认**不再亮屏**后再松手（详见 [`docs/DBR-W10_刷机与备份操作手册.md`](docs/DBR-W10_刷机与备份操作手册.md)）；
@@ -130,7 +130,7 @@
 
 5. **验收检查清单**：
    - `cat /proc/device-tree/model` 显示 `HUAWEI MatePad 11 (2023) DBR-W10`；
-   - `depmod -nv 6.12.0 2>&1 | grep -i duplicate` 无重复模块警告，`modinfo -n hi846 s5k3l6 fp5510 dbr_pen_probe v4l2loopback snd-soc-dbr-tfa9874 es7243e qcom-camss i2c-qcom-cci dby-chg` 均指向单一正确路径；
+   - `depmod -nv 6.12.0 2>&1 | grep -i duplicate` 无重复模块警告，`modinfo -n hi846 s5k3l6 fp5510 dbr_pen_probe v4l2loopback snd-soc-dbr-tfa9874 es7243e qcom-camss i2c-qcom-cci dby-chg fastrpc camcc-sm8250 pinctrl-lpass-lpi pinctrl-sm8250-lpass-lpi snd-soc-lpass-tx-macro snd-soc-lpass-va-macro q6afe` 全部 17 个模块均指向单一正确路径；
    - `iw dev wlp1s0 get power_save` 亮屏时显示 `Power save: off`（息屏由 `dbr-screenoff-powersave.service` 自动切换为 `on`）；
    - `systemctl is-active dbr-cpu7-stability.service dbr-screenoff-powersave.service` 均为 `active`，且 `cat /sys/devices/system/cpu/cpu0/cpuidle/state1/disable` 为 `0`（已释放 `rail-power-collapse` 与 UFS 省电，详见 [`docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md`](docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md)）；
    - `dmesg | grep -E 'HI846|dbr_pen_probe|tfa9874'` 确认前摄、触控/手写笔与功放全部加载正常；

@@ -141,6 +141,7 @@ if (-not (Test-Has9008Device)) {
 }
 
 Write-Host "`n=========================================================="
+Write-Host " ⚠️  安全提醒：写回分区前请先将华为 M-Pencil 从磁吸充电位取下！"
 Write-Host " 即将写回原厂引导分区恢复 HarmonyOS（boot 原厂未动）："
 Write-Host "   1) LUN4 / abl             <- $ablBak"
 Write-Host "   2) LUN0 / recovery        <- $recBak"

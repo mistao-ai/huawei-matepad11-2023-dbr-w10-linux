@@ -149,22 +149,20 @@
 
 ---
 
-### 4. 华为 M-Pencil 2 代（240 Hz 压感/倾角 + 动态发现 + 磁吸无线充）与触控修复
-- **`dbr_pen_probe.ko`（v4）**：`ILITEK_TDDI` 异常帧过滤 + `cmd_lock → mask_irq() → fix_lock` 锁序修复锁屏唤醒死锁。
-- **`dbr-mpencil.py`（v1.0.3 动态发现版）**：通过 BlueZ `ObjectManager` 自动识别已配对的华为 M-Pencil（按 `0000fe40` / `v12d1p10a5` / `M-Pencil` 匹配，同时支持 `DBR_PEN_MAC` 环境变量覆盖），不再硬编码蓝牙 MAC，换笔/换机即插即用；配套 `pen-link-keepalive.py`（兼容 M-Pencil 2/3 代）保持 GATT 0xfe42 保活订阅。
-- **`dbr-pen-charger.py`**：驱动 `CPS8601`（`i2c-3 0x41`）支持磁吸无线充电。
+### 4. 华为 M-Pencil 2 代（240 Hz 压感/倾角 + 四向自动旋转 + 低延迟 + 磁吸无线充）与触控修复
+- **`dbr_pen_probe.ko`（v5）**：接入 `drm_panel_follower`、`ILITEK_TDDI` 异常帧过滤、事件驱动 `poll()` 低延迟唤醒，以及 `cmd_lock → mask_irq() → fix_lock` 锁序修复锁屏唤醒死锁。
+- **`dbr-mpencil.py`（v3.2）**：通过 BlueZ `ObjectManager` 自动识别已配对的华为 M-Pencil（按 `0000fe40` / `v12d1p10a5` / `M-Pencil` 匹配，同时支持 `DBR_PEN_MAC` 环境变量覆盖），不再硬编码蓝牙 MAC；内置 Mutter `DisplayConfig` 四向自动旋转、`0.15s` 离屏抬笔看门狗与 `PrepareForSleep` 休眠前优雅断连 + 唤醒有界退避重连；配套 `pen-link-keepalive.py`（兼容 M-Pencil 2/3 代）保持 GATT 0xfe42 保活订阅。
+- **`dbr-pen-charger.py`（v2）**：驱动 `CPS8601`（`i2c-3 0x41`）实现 `0.65s` 快速吸附检测与磁吸无线充电，并带 `PrepareForSleep` 延迟休眠锁（进深睡前主动断电防带载）。
 
 ---
 
-### 5. 电源键安全锁屏息屏、根治睡眠卡死与双 DSI 开屏花屏（`v1.0.3`）
-- **睡眠卡死根因**：GNOME 默认 `power-button-action = 'suspend'` 会触发 SM8250 `s2idle`；睡眠超 3 分钟唤醒后 `systemd` 看门狗强杀 `systemd-logind` 导致桌面失联黑屏，同时触发 `msm_dpu` `Failed to resume (-22)` 与 `q6asm-dai` 音频异常。
+### 5. 双 DSI 开屏零花屏、阶段 2d 真 DPMS 与阶段 3c 真 `s2idle` 两段式休眠（`v1.1.0`）
 - **开屏花屏 / 半屏黑屏根因**：
   1. `gnome-shell` 默认启用高通 UBWC 压缩扫描（`modifier=0x500000000000001`）在双 Layer Mixer 上半屏引发彩色马赛克；通过 `/etc/environment.d/91-dbr-mutter-noubwc.conf`（`MUTTER_DEBUG_USE_KMS_MODIFIERS=0` + `FD_MESA_DEBUG=noubwc`）切回线性扫描输出（保留完整 `FD650` 硬件加速）彻底消除。
-  2. 主线 6.12 `msm_dpu` + `NT36523` 双 DSI 在反复 `DPMS OFF → ON` 通道重建时易发生两路错相或下半屏黑屏，且 `gsd-power` 会在桌面锁屏（`ActiveChanged(true)`）瞬间主动调用 `gsd_display_config_set_power_save_mode(proxy, 3)` 拆断双 DSI。
-- **终极零花屏方案**：
-  - 系统级禁用 `s2idle`（`99-dbr-disable-suspend.conf` + `mask sleep/suspend/hibernate/hybrid-sleep.target`）与 `WatchdogSec=0` 兜底；
-  - 15 行 `LD_PRELOAD` 拦截库 `drivers/no-dpms/dbr-no-dpms.c`（`/usr/local/lib/libdbr-no-dpms.so`，仅挂载给 `org.gnome.SettingsDaemon.Power.service`）拦截 `gsd-power` 的 `mode != 0` DPMS 关屏调用，不改系统包且升级不丢；
-  - 用户服务 **`dbr-powerkey-lock`** 监听 `pm8941_pwrkey` 并通过 `70-dbr-powerkey.rules` 授权的 `RT4539` 硬件 `bl_power`（`4 ↔ 0`）直接开关 LED 背光：**短按（< 1.2s）**秒锁屏关背光 / `<10ms` 秒亮屏，**长按（≥ 1.2s）**唤出原生关机弹窗，并接管锁屏 30 秒自动关背光与桌面空闲 10 分钟自动锁屏关背光。
+  2. 主线 6.12 `msm_dpu` + `NT36523` 双 DSI 在反复 `DPMS OFF → ON` 通道重建时易发生两路错相或下半屏黑屏；阶段 2d 补丁 [`0007-phase2d-dpms-dpu-perf.patch`](kernel/patches/0007-phase2d-dpms-dpu-perf.patch) 根治双 DSI 同步后，配合 `libdbr-no-dpms.so` 避免 `gsd-power` 与用户态竞态，实现 7/7 零花屏真 DPMS 开关。
+- **阶段 3c 真 `s2idle` 与两段式平板休眠**：
+  - 合入 8 个阶段 3 补丁 [`0008..0015`](kernel/patches/)（修复 DPU/CCI 唤醒、LPASS ADSP / SLPI 双 100% 休眠、`fastrpc TASK_FREEZABLE` 根治唤醒崩溃、USB HS-PHY、UFS `spm_lvl=5` 与 PCIe `deinit→reinit` `100 ms` 恢复 Wi-Fi 6），彻底解除 `v1.0.x` 时代的 `s2idle` 禁用限制（移除旧 `99-dbr-disable-suspend.conf`，改用 `99-dbr-s2idle.conf` 并恢复 GNOME 原生「挂起」）；
+  - 用户服务 **`dbr-powerkey-lock` v4.1** 接管 `pm8941_pwrkey`：**短按（< 1.2s）**立刻锁屏并进入真 DPMS（秒亮、不断网），**拔电息屏满 10 分钟**（`/etc/dbr-w10/s2idle-delay-sec`）自动转入真 `s2idle` 深睡（实测 `~0.315 W` / `~81 mA`），**插电充电默认不断网**（`/etc/dbr-w10/s2idle-on-ac=0`），**长按（≥ 1.2s）**唤出原生关机弹窗，唤醒自动 armed `1.5s` 电源键去抖，并支持 `/etc/dbr-w10/screenoff-mode` 免重启在 `s2idle` / `dpms` / `backlight` 间一键切换。
 
 ---
 
@@ -185,7 +183,7 @@
 ├── docs/                             # 详细操作手册、硬件验证规范与历史排障归档
 │   ├── DBR-W10_刷机与备份操作手册.md            # 全流程人机双读刷机步骤手册（含鸿蒙 4.3 进 9008 手法与 AI 门禁）
 │   ├── DBR-W10_PM8150B旁路充电验证与开发记录.md  # PM8150B 只读遥测实锤数据 + 六阶段强制验证路径
-│   ├── DBR-W10_待机功耗优化与深度睡眠研究记录.md # 阶段 1/1.5 实测省电 33%-37% 记录 + 阶段 2/3 深睡卡点分析
+│   ├── DBR-W10_待机功耗优化与深度睡眠研究记录.md # 阶段 1 → 阶段 3c 真 s2idle (~0.315W) 完整攻关与硅片实证记录
 │   └── DBR-W10_Ubuntu刷机与排障交接记录.md
 ├── tools/
 │   ├── README.md                     # macOS / Linux 安装 bkerler/edl 与 platform-tools 指引

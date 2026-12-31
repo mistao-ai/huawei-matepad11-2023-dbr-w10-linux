@@ -1,10 +1,10 @@
-# 华为 MatePad 11 2023 柔光版（DBR-W10）全流程刷机步骤手册（人机双读版 · v1.0.4）
+# 华为 MatePad 11 2023 柔光版（DBR-W10）全流程刷机步骤手册（人机双读版 · v1.1.0）
 
 > **文档定位**：本手册同时面向 **① 全程手动操作的机主** 与 **② 辅助执行的 AI 编程助手（Antigravity / Claude Code / Codex / Cursor 等）**。  
 > - **手动用户**：直接按「阶段 0 → 阶段 7」顺序操作，每一步均给出明确手法、命令与预期现象。  
 > - **AI 助手**：每个阶段均标注 **`[AI 门禁]`**——只读探测、哈希校验和脚本生成可由 AI 执行；**凡涉及物理按键操作、9008/Fastboot 分区写入、格式化 `userdata`、重登或重启平板，AI 必须暂停并向人类明确说明风险、取得确认后再执行！**
 >
-> **版本同步**：已对齐 **[Release `v1.0.4`](https://github.com/mistao-ai/huawei-matepad11-2023-dbr-w10-linux/releases/tag/v1.0.4)** 及根 [`README.md`](../README.md) / [`AGENTS.md`](../AGENTS.md)。
+> **版本同步**：已对齐 **[Release `v1.1.0`](https://github.com/mistao-ai/huawei-matepad11-2023-dbr-w10-linux/releases/tag/v1.1.0)**（阶段 3c 真 `s2idle` 全量整合版）及根 [`README.md`](../README.md) / [`AGENTS.md`](../AGENTS.md)。
 
 ---
 
@@ -13,7 +13,7 @@
 ### 1.1 实机核实硬件档案与批次边界
 - **机型与主板**：华为 MatePad 11 2023 柔光版（`DBR-W10` / `HWDBR-H`，主板代号 `DBR` / `SH1DBRLM`，`boardid=8440`）。
 - **处理器批次**：存在 **骁龙 865（`SM8250`，本机 `/sys/devices/soc0/` 实测 `soc_id=356` rev `2.1`、CPU 2.84 GHz、GPU `305–587 MHz` 6 档）** 与 **骁龙 870（`SM8250-AC`）** 批次，共用同一套 `qcom,sm8250` 主线驱动与固件。
-- **屏幕与触控批次（必核对！）**：本仓库预编译 FIT 内核与 `dts/fcam-memfix.dts` 针对 **`190` 面板批次（`huawei,dbr-w00-190` / `novatek,nt36523`）+ `ILITEK_TDDI` 触控（PID `0x98821d03`）**。若你的设备是 **`110` 面板**或 **Novatek 联咏触控**批次，需先参照 [yuuko-1410/dbr-w00-drivers](https://github.com/yuuko-1410/dbr-w00-drivers) 切换 DTS 节点并重编 FIT，否则开机可能黑屏或无触控。
+- **屏幕与触控批次（必核对！）**：本仓库预编译 FIT 内核与 `dts/fcam-memfix.dts` 针对 **`190` 面板批次（`huawei,dbr-w00-190` / `novatek,nt36523`）+ `ILITEK_TDDI` 触控（PID `0x98821d03`）**。若你的设备是 **`110` 面板批次**，本仓库已整理实验性变体 [`dts/fcam-memfix-110.dts`](../dts/fcam-memfix-110.dts)（**注：未经 110 实机验证，不保证 100% 可用**）；若同时属于 **Novatek 联咏触控批次**，仍需参照 [yuuko-1410/dbr-w00-drivers](https://github.com/yuuko-1410/dbr-w00-drivers) 切换触控节点并重编 FIT，否则开机可能黑屏或无触控。
 - **其余关键外设**：背光 `RT4539`（`/sys/class/backlight/rt4539-backlight`）、前摄 `HI846`（8MP，`gpio153` EGPIO）、后摄 `S5K3L6`（13MP）+ `FP5510` 对焦马达、4×`TFA9874` 扬声器 + `ES7243E` 麦克风（`gpio159` EGPIO）、Wi-Fi `QCA6390/6391`、电源/充电 `PM8150B`（`dby-chg` / `dby-fg-readonly`）、磁吸笔充 `CPS8601`、SLPI 传感器 `LIS2DW12` + `TCS3408`。
 
 ### 1.2 UFS 关键分区地图（单槽动态分区，实机核实）
@@ -35,7 +35,7 @@
 2. **绝不覆写 `boot` / `xbl` / `GPT` / `oeminfo` / `persist` / `modem`**：Linux FIT 内核只能写 **`reserved3`**，刷入后必须回读前 `$SIZE` 字节比对 SHA-256 完全一致。
 3. **刷解锁 ABL 后原厂鸿蒙无法启动属于预期现象**：不要慌张误以为变砖，随时可通过阶段 7 的 9008 回滚脚本恢复原厂鸿蒙。
 4. **切勿混刷 DBY-W09（2021 款）的 `boot` / `super` / `vendor` 或他机 `recovery.img`**；仅借用其解锁版 `abl`，封装 U-Boot 必须基于**本机**备份的 `recovery.img`。
-5. **严禁刷入不含内存黑洞修复的旧版 FIT（如 `dbr-w00-audio20.itb`）**：必须使用本仓库 `dbr-w10-fcam-memfix.itb`（已删除重复 `/memory` 节点并补齐 4 处 `no-map` 保留区，根治随机单核硬死锁）。
+5. **严禁刷入不含内存黑洞修复的旧版 FIT（如 `dbr-w00-audio20.itb`）**：必须使用本仓库最新 Release `v1.1.0` 的 **`dbr-w10-phase3c-s2idle.itb`**（含内存黑洞修复、前摄 HI846、阶段 2d 真 DPMS 与阶段 3c 真 `s2idle` 全套补丁）。
 6. **严禁读取或 `hexdump` `/sys/bus/nvmem/devices/qfprom0/nvmem`**：会触碰 SM8250 TrustZone XPU 安全熔丝区导致**立即硬重启**（查芯片信息只读 `/sys/devices/soc0/*`）。
 7. **严禁在运行中的 GNOME Wayland 会话内执行 `systemctl restart systemd-logind`**：会导致桌面永久失联黑屏；修改 `logind.conf.d` 后留待正常重启生效。
 8. **修改 PM8150B 充电/旁路驱动前必须走六阶段验证路径**：详见 [`DBR-W10_PM8150B旁路充电验证与开发记录.md`](DBR-W10_PM8150B旁路充电验证与开发记录.md)，严禁盲写 PMIC 寄存器。
@@ -51,12 +51,12 @@
    - 一台 macOS 或 Linux 电脑（Windows 用户建议在 Linux 虚拟机/USB 直通环境或已装好 9008 驱动的环境操作；本仓库 `scripts/*.sh` 原生支持 macOS 与 Linux）；
    - 一根**高通 Type-C 9008 工程线（带按键短接开关）** + 一根可靠的普通 USB-C 数据线（Fastboot / UMS 用）。
 2. **安装宿主工具**：按 [`tools/README.md`](../tools/README.md) 安装 `bkerler/edl` 与 Android `platform-tools`（`adb` / `fastboot`）。
-3. **克隆本仓库并下载 Release `v1.0.4` 全部 7 个文件**放入 `./release-v1.0.4/`：
+3. **克隆本仓库并下载 Release `v1.1.0` 全部 7 个文件**放入 `./release-v1.1.0/`：
    ```bash
    git clone https://github.com/mistao-ai/huawei-matepad11-2023-dbr-w10-linux.git
    cd huawei-matepad11-2023-dbr-w10-linux
-   # 从 GitHub Releases v1.0.4 下载全部 7 个文件到 ./release-v1.0.4/ 后校验：
-   (cd release-v1.0.4 && sha256sum -c SHA256SUMS-v1.0.4.txt)
+   # 从 GitHub Releases v1.1.0 下载全部 7 个文件到 ./release-v1.1.0/ 后校验：
+   (cd release-v1.1.0 && sha256sum -c SHA256SUMS-v1.1.0.txt)
    ```
 4. **放置并校验 9008 引导材料（详见 [`firmware/README.txt`](../firmware/README.txt)）**：
 
@@ -145,7 +145,7 @@ HarmonyOS 4.2 / 4.3 已封堵 `adb reboot edl`，请优先使用以下 **Harmony
 > **`[AI 门禁]`**：每次 `fastboot flash` 前，AI 必须打印目标分区名、镜像大小（`reserved3` 必须 `≤ 25,165,824` B）与 SHA-256 并取得确认；**严禁出现 `fastboot flash boot`！**
 
 1. **用本机原厂 `recovery.img` 封装 `u-boot.bin`**：
-   - 拆解阶段 2 备份的 `backups/<时间戳>/priority/recovery.img`（保留原厂 `ramdisk`、`cmdline`、`pagesize`、`os_version` 与地址偏移），仅把 `kernel` 替换为 `gzip -9 -c release-v1.0.4/u-boot.bin`，重新打包为 `recovery-uboot.img`；
+   - 拆解阶段 2 备份的 `backups/<时间戳>/priority/recovery.img`（保留原厂 `ramdisk`、`cmdline`、`pagesize`、`os_version` 与地址偏移），仅把 `kernel` 替换为 `gzip -9 -c release-v1.1.0/u-boot.bin`，重新打包为 `recovery-uboot.img`；
    - 生成禁用校验的 `recovery_vbmeta-disabled.img`（`avbtool make_vbmeta_image --flags 2`）；
    - 准备写入 `misc` 分区的 `boot-recovery` 标志（让 ABL 每次开机自动跳转 `recovery` 里的 U-Boot）。
 2. **在底层 Fastboot 刷入 U-Boot Recovery**：
@@ -155,42 +155,42 @@ HarmonyOS 4.2 / 4.3 已封堵 `adb reboot edl`，请优先使用以下 **Harmony
    # 若尚未置位 misc 的 boot-recovery，按上游指引写入 misc 后重启：
    fastboot reboot
    ```
-3. **刷入 `v1.0.4` 稳定版 Linux 6.12 FIT 内核到 `reserved3`**：
+3. **刷入 `v1.1.0` 阶段 3c 深度睡眠版 Linux 6.12 FIT 内核到 `reserved3`**：
    - 重启后平板将进入 **U-Boot**，使用音量键/电源键选择进入 U-Boot 的 **Fastboot** 模式；
-   - 确认 `release-v1.0.4/dbr-w10-fcam-memfix.itb` 大小为 `23,339,675` B（`< 24 MiB`）、SHA-256 为 `4e00b270e66e274f658b334795af6df6fe417934ece59bcd1a950dd640ba9370`，随后执行：
+   - 确认 `release-v1.1.0/dbr-w10-phase3c-s2idle.itb` 大小为 `22,714,667` B（`< 24 MiB`）、SHA-256 为 `0187dab2a4c796db99d1b1a6ae11e876e7b61e921920fe9e8e34fe9febb06561`，随后执行：
      ```bash
-     fastboot flash reserved3 release-v1.0.4/dbr-w10-fcam-memfix.itb
+     fastboot flash reserved3 release-v1.1.0/dbr-w10-phase3c-s2idle.itb
      ```
 4. **在 `userdata` 部署 Ubuntu 26.04 LTS ARM64 根文件系统**：
    - 在 U-Boot 菜单选择 **USB Mass Storage (UMS)**，此时平板整个 UFS 会作为外置磁盘挂载到电脑；
    - **极其谨慎核对磁盘路径**，仅对 **`userdata`（`sda40` / ~220 GB）** 格式化为 `ext4`（卷标建议 `ubuntu` / 与 U-Boot `bootcmd` 对齐），**绝对不要动其他任何小分区！**
    - 解压干净的 **Ubuntu 26.04 LTS ARM64** 根文件系统到 `userdata`（或解压小群/网盘分享的脱敏整合镜像，直接跳过后续大部分等待时间）；
-   - 若为官方基础 rootfs，在卸载 UMS 前预先配置好：`/etc/fstab`、创建桌面用户、安装或预置网络/SSH/桌面环境，并将本仓库与 `release-v1.0.4/` 拷贝到用户主目录；
+   - 若为官方基础 rootfs，在卸载 UMS 前预先配置好：`/etc/fstab`、创建桌面用户、安装或预置网络/SSH/桌面环境，并将本仓库与 `release-v1.1.0/` 拷贝到用户主目录；
    - 安全 `sync` 并弹出 UMS 后，在 U-Boot 选择正常启动，平板将首次进入 **Mainline Linux 6.12 + Ubuntu 26.04 ARM64**！
 
 ---
 
-## 七、阶段 5：平板端一键全自动适配（Release `v1.0.4`）
+## 七、阶段 5：平板端一键全自动适配（Release `v1.1.0`）
 
-> **`[AI 门禁]`**：必须以**普通桌面用户（禁止 root）**在平板终端或 SSH 内运行一键脚本；先跑 `--dry-run` 预览，确认内核为 `6.12.0`、`aarch64` 后再正式执行。**绝不在桌面会话内重启 `systemd-logind`！**
+> **`[AI 门禁]`**：操作前先确认已**取下磁吸充电位上的华为 M-Pencil**；必须以**普通桌面用户（禁止 root）**在平板终端或 SSH 内运行一键脚本；先跑 `--dry-run` 预览，确认内核为 `6.12.0`、`aarch64` 后再正式执行。**绝不在桌面会话内重启 `systemd-logind`！**
 
 1. **一条命令完成全部硬件驱动、服务、扩展与桌面调优**：
    ```bash
    cd ~/huawei-matepad11-2023-dbr-w10-linux
    # 第 1 步：先预览（零改动）
-   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.0.4 --dry-run
+   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.0 --dry-run
    # 第 2 步：正式一键部署（如暂不需要 PM8150B 旁路充电驱动可追加 --skip-bypass）
-   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.0.4
+   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.0
    ```
    该脚本将自动依次完成：
-   - `SHA256SUMS-v1.0.4.txt` 完整性校验；
+   - `SHA256SUMS-v1.1.0.txt` 完整性校验；
    - 安装全部运行与轻量编译依赖，将用户加入 `video,input,plugdev` 组；
-   - 解压 `modules-6.12.0.tar.gz` → **自动备份原版 `dby-chg.ko` 至 `/usr/lib/modules/6.12.0/backup-orig/dby-chg.ko`** → 解压全部 **10 个**修复模块（含 `es7243e.ko` EGPIO159 麦克风修复与 `dby-chg.ko` 硬件旁路驱动）→ `depmod -a 6.12.0` 零重复验证；
+   - 解压 `modules-6.12.0.tar.gz` → **自动备份原版 `dby-chg.ko` 至 `/usr/lib/modules/6.12.0/backup-orig/dby-chg.ko`** → 解压全部 **17 个**修复模块（含 `dbr_pen_probe` v5、`es7243e` 麦克风、旁路 `dby-chg`、`fastrpc TASK_FREEZABLE`、`camcc-sm8250` 与 5 个 LPASS/ADSP 休眠模块）→ `depmod -a 6.12.0` 零重复验证；
    - 安装 Ubuntu 26.04 `libcamera 0.7.0` SoftISP 偏色修复包与开源补丁版 `dbr-hexagonrpcd`；
-   - 本机秒编安装 `libdbr-no-dpms.so`（防双 DSI 唤醒花屏）与 `libdbr-stylus-cursor.so`（消手写笔幽灵箭头）；
-   - 合并 `rootfs-overlay/`（udev、systemd、WirePlumber 扬声器/麦克风、UCM2、双摄调色表、工具脚本）；
-   - 安装并启用 `dbr-sysmon@dbr-w10`（含旁路控制与紧凑「相机助手」）和 `osk-button@dbr-w10`（若装了上游 GJS OSK 则自动汉化 + 注入 68 键布局）；
-   - 系统级禁用不稳定的 `s2idle` 挂起并启用全部系统与用户服务（自动停用重复的独立托盘 `dbr-camera-tray.service`）。
+   - 本机秒编安装 `libdbr-no-dpms.so`（防 `gsd-power` 竞态拆链）与 `libdbr-stylus-cursor.so`（v4.3 消手写笔幽灵箭头）；
+   - 合并 `rootfs-overlay/`（udev、systemd、`system-sleep` 钩子、WirePlumber 扬声器/麦克风、UCM2、双摄调色表、工具脚本）；
+   - 安装并启用 `dbr-sysmon@dbr-w10`（含旁路控制与紧凑「相机助手」）和 `osk-button@dbr-w10`（若装了上游 GJS OSK 则自动汉化 + 注入 68 键布局），并修复 DING Wayland 旋转截断；
+   - 启用阶段 3c 真 `s2idle` 挂起与两段式平板休眠（拔电锁屏 10 分钟深睡、插电不断网；保持禁用休眠到磁盘），并启用全部系统与用户服务（自动停用重复的独立托盘 `dbr-camera-tray.service`）。
 2. **（可选）激活 SLPI 自动旋转、无极自动亮度与指关节双击截屏**：
    - 因每台平板传感器校准参数唯一且属原厂专有文件，需从**本机 `persist`（`/dev/disk/by-partlabel/persist`，务必 `-o ro` 只读挂载！）**及本机原厂 `vendor`/`odm` 提取 DSP 骨架与 123 份传感器注册表到 `/var/lib/dbr-sensors/`，再将目录属主设为 `fastrpc:fastrpc` 并重跑一次 `./scripts/install-all-on-tablet.sh --skip-apt --skip-modules`，脚本检测到 `/var/lib/dbr-sensors/sensors/registry` 后会自动屏蔽 `iio-sensor-proxy` 并拉起 `dbr-hexagonrpcd` / `dbr-sensor-proxy` / `dbr-knuckle-screenshot`。
 3. **正常重启一次**（使新用户组 `video/input/plugdev`、`logind.conf.d`、防看门狗 drop-in 与全部内核模块完全生效）：
@@ -205,16 +205,18 @@ HarmonyOS 4.2 / 4.3 已封堵 `adb reboot edl`，请优先使用以下 **Harmony
 > **`[AI 门禁]`**：AI 逐项运行以下只读命令核对；测试摄像头请切普通用户（禁止 root），若生成测试照片核验后必须立即删除。
 
 ```bash
-# 1. 设备型号与内核模块零重复
+# 1. 设备型号与全部 17 个内核模块零重复
 cat /proc/device-tree/model
 # 期望：HUAWEI MatePad 11 (2023) DBR-W10
 depmod -nv 6.12.0 2>&1 | grep -i -E 'duplicate|warning' || echo "depmod clean"
-for m in hi846 s5k3l6 fp5510 dbr_pen_probe v4l2loopback snd-soc-dbr-tfa9874 es7243e qcom-camss i2c-qcom-cci dby-chg; do
-  printf "%-20s -> %s\n" "$m" "$(modinfo -n "$m")"
+for m in hi846 s5k3l6 fp5510 dbr_pen_probe v4l2loopback snd-soc-dbr-tfa9874 es7243e qcom-camss i2c-qcom-cci dby-chg fastrpc camcc-sm8250 pinctrl-lpass-lpi pinctrl-sm8250-lpass-lpi snd-soc-lpass-tx-macro snd-soc-lpass-va-macro q6afe; do
+  printf "%-26s -> %s\n" "$m" "$(modinfo -n "$m")"
 done
 
-# 2. 电源键安全锁屏、防 s2idle 与拦截库生效
-systemctl is-enabled suspend.target                               # 期望：masked
+# 2. 阶段 3c s2idle 两段式休眠、UFS spm_lvl=5 与拦截库生效
+systemctl is-enabled suspend.target hibernate.target              # 期望：static / masked
+cat /sys/devices/platform/soc@0/1d84000.ufshc/spm_lvl             # 期望：5
+dbr-powerkey-lock --status                                        # 期望：mode=s2idle, s2idle_delay_sec=600, s2idle_on_ac=False
 systemctl --user is-active dbr-powerkey-lock.service dbr-vcam-relay.service
 grep libdbr-no-dpms.so /proc/$(pgrep -x gsd-power)/maps | head -n 1
 grep libdbr-stylus-cursor.so /proc/$(pgrep -x gnome-shell)/maps | head -n 1
