@@ -1,4 +1,4 @@
-# DBR-W10 完整摄像头栈修复说明（v1.1.0）
+# DBR-W10 完整摄像头栈修复说明（v1.1.1）
 
 本目录包含华为 MatePad 11 (2023) 柔光版（`DBR-W10` / `SM8250`）在主线 Linux `6.12.0` + Ubuntu `26.04.1 LTS`（`libcamera 0.7.0`）上打通前后双摄日常可用体验的三层修复源码与补丁：
 
@@ -29,7 +29,7 @@
 2. **`CameraLens`（`fp5510`）全链路打通与 CDAF 算法（`src/ipa/simple/algorithms/af.cpp`）**：在 `soft.mojom` / `SoftwareIsp` / `SimplePipeline` 透传 `sensor_->focusLens()` 并在后置 `S5K3L6` 自动激活；支持标准 `libcamera::controls`（`AfMode` / `AfTrigger` / `LensPosition`）与运行态 IPC（`$XDG_RUNTIME_DIR/dbr-cam-af-ctrl`），采用双向粗扫 + 细扫抛物线插值合焦、AGC 启动等待、暗场防乱抽风保护与场景突变重触发；前置 `HI846` 无对焦马达时自动跳过。
 3. **全局无重启实时数字变焦（`DebayerCpu`）**：读取 `$XDG_RUNTIME_DIR/dbr-cam-zoom`（`1.00–4.00`），在 `1.0x` 时零开销直通，`>1.0x` 时以定点双线性插值实时裁剪放大，**GNOME 系统相机（`snapshot`）、浏览器与视频会议全部原生生效**，并每 250 ms 发布 `$XDG_RUNTIME_DIR/dbr-cam-isp-status.json` 心跳与前端界面协同。
 
-> 注：Release `v1.1.0` 中的 `dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz` 仅包含 `fix-softisp-blc-and-init.patch`；如需启用原生 CDAF 与全局变焦，请按 `fix-softisp-blc-and-init.patch` → `add-softisp-cdaf-and-zoom.patch` 顺序打补丁后使用 `meson`/`ninja` 编译并配合 `ipa_verify` 校验签名（或等待后续 Release 预编译包）。
+> 针对 Ubuntu 26.04 `libcamera 0.7.0-1ubuntu2` 已完整合入上述两份补丁并重新签名校验的预编译包（`libcamera.so.0.7.0` + `ipa_soft_simple.so` + `.sign` + `hi846.yaml` / `s5k3l6.yaml`）已打包在 **Release `v1.1.1`** 的 `dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz`（SHA-256: `47db913b1b36b183667944a5b8cd60ffe2338dd655db95aa433e9b94333b5e83`）中；如需自编，按 `fix-softisp-blc-and-init.patch` → `add-softisp-cdaf-and-zoom.patch` 顺序打补丁后使用 `meson`/`ninja` 编译并配合 `ipa_verify` 校验签名即可。
 
 ## 3. 微信 / QQ / 飞书 / 腾讯会议通用虚拟摄像头与「相机助手」v2.0
 
