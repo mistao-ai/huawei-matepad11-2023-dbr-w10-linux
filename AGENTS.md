@@ -29,6 +29,8 @@
    - 严禁加载已被 `99-dbr-stability.conf` 拉黑的生产 TZ 敏感模块（`qcrypto`、`icc_bwmon`、`qcom_rng`、`gpi`、`qcom_wdt`、`coresight*`、`stm_core`、`lmh`）；
    - 严禁在线执行 `modprobe -r fastrpc` 热卸载 `fastrpc.ko`（`qcom_glink` 重载会触发 `-EEXIST` 崩溃），替换模块后必须重启生效；
    - 手动触发底层 `echo freeze > /sys/power/state` 测试前，必须先停 `dbr-pen-charger.service` 并拉低 `gpiochip3 50=0 92=0`；日常走 `systemctl suspend` 或电源键 `s2idle` 已由 `PrepareForSleep` 延迟休眠锁与 `system-sleep` 钩子自动保护。
+10. **刷写内核 / 安装驱动 / 测试休眠前，必须提醒用户先取下磁吸位上的华为 M-Pencil！**
+   - 实机开发曾出现带笔刷写/切换驱动与 `s2idle` 深睡测试后，M-Pencil 笔端失灵（光标/触控笔迹无法恢复）的硬件踩坑；AI 助手在指导用户刷写 `reserved3` FIT、安装/替换内核模块（特别是 `s2idle`、`fastrpc`、`dbr_pen_probe`、`dbr-pen-charger` / `CPS8601` 磁吸充电相关驱动）、或执行挂起/强重启测试前，**必须先明确提醒用户把 M-Pencil 从平板磁吸充电位拿下来放一边**，待重启稳定后再放回！
 
 ## 2. 一键复用部署流程（对齐 `v1.1.0` 全量整合版）
 

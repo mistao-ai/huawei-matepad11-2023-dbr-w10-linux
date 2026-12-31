@@ -30,7 +30,7 @@
 | LUN0 | `recovery_vbmeta` | `sda24` | 刷入禁用 AVB 校验的 `recovery_vbmeta` |
 | LUN0 | `userdata` | `sda40` | 格式化为 `ext4`，存放 Ubuntu 26.04 LTS ARM64 根文件系统（约 220 GB） |
 
-### 1.3 8 条绝对安全红线（人机共守）
+### 1.3 9 条绝对安全红线（人机共守）
 1. **先备份再写入**：未通过 `./scripts/01_edl_probe_and_backup.sh backup` 完成 9008 全量备份并校验 `SHA256SUMS.txt` 前，**严禁向平板写入任何分区**。
 2. **绝不覆写 `boot` / `xbl` / `GPT` / `oeminfo` / `persist` / `modem`**：Linux FIT 内核只能写 **`reserved3`**，刷入后必须回读前 `$SIZE` 字节比对 SHA-256 完全一致。
 3. **刷解锁 ABL 后原厂鸿蒙无法启动属于预期现象**：不要慌张误以为变砖，随时可通过阶段 7 的 9008 回滚脚本恢复原厂鸿蒙。
@@ -39,6 +39,7 @@
 6. **严禁读取或 `hexdump` `/sys/bus/nvmem/devices/qfprom0/nvmem`**：会触碰 SM8250 TrustZone XPU 安全熔丝区导致**立即硬重启**（查芯片信息只读 `/sys/devices/soc0/*`）。
 7. **严禁在运行中的 GNOME Wayland 会话内执行 `systemctl restart systemd-logind`**：会导致桌面永久失联黑屏；修改 `logind.conf.d` 后留待正常重启生效。
 8. **修改 PM8150B 充电/旁路驱动前必须走六阶段验证路径**：详见 [`DBR-W10_PM8150B旁路充电验证与开发记录.md`](DBR-W10_PM8150B旁路充电验证与开发记录.md)，严禁盲写 PMIC 寄存器。
+9. **刷写内核 / 安装驱动 / 测试休眠前务必取下磁吸位上的华为 M-Pencil**：在刷机、安装/替换驱动模块（尤其是 `s2idle`、`fastrpc`、`dbr_pen_probe`、`dbr-pen-charger` / `CPS8601` 磁吸充相关驱动）或测试休眠/强重启期间，**请提前把手写笔从平板侧边磁吸充电位拿下来放一边**，待重启稳定后再吸回，避免驱动/供电状态突变导致 M-Pencil 笔端失灵损坏。
 
 ---
 
