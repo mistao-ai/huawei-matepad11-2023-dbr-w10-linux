@@ -45,7 +45,7 @@
 > [!IMPORTANT]
 > **3. 处理器平台与屏幕/触控批次确认**
 > - 华为 2023 款 MatePad 11 柔光版（`DBR-W10`）同时存在 **骁龙 865（`SM8250`，本机实测 `soc_id=356` rev `2.1`、CPU 2.84 GHz、原厂 `dtbo.img` GPU `pwrlevels-0` 6 档封顶 `587 MHz`）** 与 **骁龙 870（`SM8250-AC`）** 批次，共用同一套 `qcom,sm8250` 主线驱动与原厂固件；当前 CPU 超大核运行在 2.84 GHz、GPU 稳定对齐原厂 587 MHz 6 档调频。
-> - **面板与触控批次**：本仓库预编译 FIT 与 `dts/fcam-memfix.dts` 针对 **`190` 面板批次（`huawei,dbr-w00-190` / `novatek,nt36523`）+ `ILITEK_TDDI` 触控芯片（Chip PID `0x98821d03`，鸿蒙料号 `W358AX1100/1300`）**。若你的设备属于 **`110` 面板批次** 或 **Novatek 联咏触控批次**，需参照上游 [yuuko-1410/dbr-w00-drivers](https://github.com/yuuko-1410/dbr-w00-drivers) 切换面板/触控节点后再重编 DTS 与 FIT。
+> - **面板与触控批次**：本仓库预编译 FIT 与 `dts/fcam-memfix.dts` 针对 **`190` 面板批次（`huawei,dbr-w00-190` / `novatek,nt36523`）+ `ILITEK_TDDI` 触控芯片（Chip PID `0x98821d03`，鸿蒙料号 `W358AX1100/1300`）**。本仓库另按上游 `110/190` 差异整理了实验性 **`110` 面板变体 [`dts/fcam-memfix-110.dts`](dts/fcam-memfix-110.dts)**（仅切换 `panel@0` `compatible` 为 `"huawei,dbr-w00-110", "novatek,nt36523"`，完整保留内存黑洞等修复），**但作者无 `110` 实机，未经实机验证、不保证 100% 可用**；若你的设备同时属于 **Novatek 联咏触控批次**，仍需参照上游 [yuuko-1410/dbr-w00-drivers](https://github.com/yuuko-1410/dbr-w00-drivers) 调整触控节点与驱动后自行编译 DTS 与 FIT。
 
 > [!CAUTION]
 > **4. 分区红线：日常更新 Linux 内核只刷 `reserved3`，绝不要覆写 `boot`！**
@@ -187,7 +187,8 @@
 │   ├── README.md                     # macOS / Linux 安装 bkerler/edl 与 platform-tools 指引
 │   └── README_Windows.md             # Windows 驱动（9008 / Fastboot）与工具一键安装指引
 ├── dts/                              # 最终修复版设备树源码（含内存黑洞修复与 pm8941-pwrkey wakeup-source）与 FIT 描述
-│   ├── fcam-memfix.dts
+│   ├── fcam-memfix.dts               # 190 面板批次（已实机验证）
+│   ├── fcam-memfix-110.dts           # 110 面板批次实验性变体（未经 110 实机验证，不保证 100% 可用）
 │   └── dbr-w00-fcam-memfix.its
 ├── kernel/
 │   └── patches/
@@ -416,11 +417,13 @@ sudo sync && sudo reboot
 - [x] **息屏待机软件层深度省电（阶段 1 + 1.5 + `qcom-camss` PM 修复）**：释放 8 核 `cpuidle/state1` 与 UFS 休眠降频、新增 `dbr-screenoff-powersave` 息屏动态省电并消除 `dwc3` `230 次/秒` 中断风暴（USB 100% 挂起）、反向移植 `qcom-camss` 上游 `prepare_streaming` 补丁实现相机 ISP 闲置 100% 挂起，假息屏待机功耗实测从 `-2.92 W` 降至 `-1.916 W`（稳态 `-1.823 W`）。
 - [x] **阶段 2d 双 DSI + DPU 真 DPMS 断电息屏 & M-Pencil / 旋转光标体验打磨**：合入 `kernel/patches/0007-phase2d-dpms-dpu-perf.patch`、`pm8941-pwrkey` `wakeup-source;`、`dbr_pen_probe.c` v5（`drm_panel_follower` + 低延迟 `poll()`）、`dbr-powerkey-lock` v3.1、`dbr-mpencil.py` v3.1（四向自动旋转 + 低延迟）、`scripts/fix_ding_rotation.sh`、`libdbr-stylus-cursor.so` v4.3 与 `osk-button@dbr-w10` v4.1，息屏待机实测降至 **均值 `-0.877 W` / 底噪 `-0.748 W`（较原版净降 70%–74%）**，7/7 手动锁屏 DPMS 开关 0 花屏/0 黑屏/0 红闪，详见 [`docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md`](docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md)。
 - [x] **阶段 3（3a/3b/3c/3d/3e）真 `s2idle` 与 `bi_tcxo=0` 全链路落地**：合入 `kernel/patches/0008..0015`、`fp5510.c` 延迟恢复、`dbr-powerkey-lock` v4.1、`dbr-mpencil.py` v3.2、`dbr-pen-charger.py` v2、`dbr-sensor-proxy` v2.1、`dbr-knuckle-screenshot` v2.1 及全套 `system-sleep` 钩子；实现 `bi_tcxo=0`、`xo/cx/mx/mmcx=0`、`ADSP/SLPI` 双 100% 休眠（0 崩溃）、UFS `spm_lvl=5`、PCIe `deinit→reinit`（`100 ms` 恢复 Wi-Fi 6），实测不插电纯 `s2idle` 待机降至 **`~0.315 W`（`~81 mA`，较原版 `5.3 W` 降耗 16.7 倍，理论纯待机约 3.75 天）**，并完成 22 项遗留资源硅片级扫雷边界实证，详见 [`docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md`](docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md)。
-- [ ] **后置摄像头连续自动对焦（CAF）**：目前可通过「相机助手」顶栏/浮窗手动调节 `fp5510` 焦距（四档预设 + `0..1023` 滑块），后续计划与 libcamera 3A 联动完善自动对焦。
+- [ ] **后置摄像头自动对焦（CAF）与数字变焦（Zoom）**：后置 `S5K3L6` 为定焦镜头 + `FP5510` 音圈对焦马达（无光学变焦），目前可通过「相机助手」顶栏/浮窗手动调节 `fp5510` 焦距（四档预设 + `0..1023` 滑块），后续计划补齐对比度自动对焦（CDAF）与无重启数字变焦。
 - [x] **微信/第三方应用麦克风格式兼容**：已完成 UCM2 `MultiMedia3 Mixer QUAT_MI2S_TX` + `52-dbr-mic-s16.conf` 48 kHz `S16LE` 调优，人声录音与通话恢复正常。
 - [x] **SLPI 自动旋转、自动亮度、指关节双击截屏与顶栏硬件监控**：已完成全链路适配与桌面体验打磨。
 - [x] **PM8150B 硬件旁路直供与充电上限保护**：新增 `drivers/bypass-chg/`（`bypass_enable` / `charge_limit_pct` / `bypass_status`）、`71-dbr-bypass-chg.rules` 以及 `dbr-sysmon@dbr-w10`（含内置「相机助手」与旁路控制）和 `osk-button@dbr-w10` 联动浮动提示，支持自动备份与一键回滚。
-- [ ] **110 面板批次适配与上游提交**：整理 `110` 面板 DTS 变体，并向上游提交 `pinctrl-sm8250.c` EGPIO 补丁与 `DBR-W10` 内存黑洞修复。
+- [x] **110 面板批次说明与上游现状核查（仅本仓库维护）**：
+  - 已在本仓库整理实验性 `110` 面板变体 [`dts/fcam-memfix-110.dts`](dts/fcam-memfix-110.dts)（基于 `dts/fcam-memfix.dts` 保留全部 `DBR-W10` 内存黑洞与相机/按键修复，仅按上游差异将 `panel@0` 切换为 `huawei,dbr-w00-110`，且已验证 `dtc` 编译与 `0011` 阶段 3b 补丁兼容）；**声明：作者无 `110` 实机，未经实机验证、不保证 100% 可用**（且部分 `110` 批次可能搭载联咏 Novatek 触控，需自行替换触控节点与驱动）。
+  - **上游核查**：Linux 主线（`torvalds/linux`）已通过提交 `b39e9199fb`（`pinctrl: qcom: sm8250: Add egpio support`）与 `0c77a239ed` 合入 SM8250 EGPIO 支持，无需再向内核主线重复提交（仅 `6.12` LTS 缺失）；`DBR-W10` 内存黑洞与 `110` 变体说明统一在本仓库公开维护，暂不向上游仓库提交未经多批次验证的 PR。
 
 ---
 
