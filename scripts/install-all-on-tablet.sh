@@ -37,7 +37,7 @@ Usage: ./scripts/install-all-on-tablet.sh [OPTIONS]
 
 Options:
   --release-dir DIR   Directory containing downloaded Release files
-                      (auto-searches: ./release-v1.1.1, ./release-v1.1.0, repo root, current dir, ~/Downloads)
+                      (auto-searches: ./release-v1.1.2, ./release-v1.1.1, ./release-v1.1.0, repo root, current dir, ~/Downloads)
   --skip-apt          Skip apt update & dependency installation
   --skip-modules      Skip extracting kernel module tarballs
   --skip-libcamera    Skip installing Ubuntu 26.04 libcamera 0.7.0 SoftISP fix
@@ -46,8 +46,8 @@ Options:
   --dry-run           Print planned commands without modifying the system
   -h, --help          Show this help message
 
-Typical usage after downloading Release v1.1.1 into ./release-v1.1.1:
-  ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.1
+Typical usage after downloading Release v1.1.2 into ./release-v1.1.2:
+  ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.2
 EOF
 }
 
@@ -123,8 +123,9 @@ fi
 
 # Auto-detect release directory if not explicitly supplied
 if [ -z "${RELEASE_DIR}" ]; then
-  for cand in "${REPO_ROOT}/release-v1.1.1" "${REPO_ROOT}/release-v1.1.0" "${REPO_ROOT}/release-v1.0.4" "${REPO_ROOT}" "${PWD}" "${HOME}/Downloads"; do
-    if [ -f "${cand}/SHA256SUMS-v1.1.1.txt" ] || \
+  for cand in "${REPO_ROOT}/release-v1.1.2" "${REPO_ROOT}/release-v1.1.1" "${REPO_ROOT}/release-v1.1.0" "${REPO_ROOT}/release-v1.0.4" "${REPO_ROOT}" "${PWD}" "${HOME}/Downloads"; do
+    if [ -f "${cand}/SHA256SUMS-v1.1.2.txt" ] || \
+       [ -f "${cand}/SHA256SUMS-v1.1.1.txt" ] || \
        [ -f "${cand}/SHA256SUMS-v1.1.0.txt" ] || \
        [ -f "${cand}/dbr-w10-all-extra-modules-6.12.0-v1.1.0.tar.gz" ] || \
        [ -f "${cand}/modules-6.12.0.tar.gz" ]; then
@@ -148,7 +149,7 @@ fi
 # Verify SHA-256 checksums for any present Release files
 SHA_MANIFEST=""
 if [ -n "${RELEASE_DIR}" ]; then
-  for mf in "SHA256SUMS-v1.1.1.txt" "SHA256SUMS-v1.1.0.txt"; do
+  for mf in "SHA256SUMS-v1.1.2.txt" "SHA256SUMS-v1.1.1.txt" "SHA256SUMS-v1.1.0.txt"; do
     if [ -f "${RELEASE_DIR}/${mf}" ]; then
       SHA_MANIFEST="${mf}"
       break

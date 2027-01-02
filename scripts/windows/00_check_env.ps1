@@ -170,9 +170,11 @@ foreach ($item in $fwChecks) {
     }
 }
 
-Write-Host "`n[4/4] 校验 Release / 镜像哈希清单（SHA256SUMS-v1.1.1.txt / v1.1.0 / SHA256SUMS.txt）..."
+Write-Host "`n[4/4] 校验 Release / 镜像哈希清单（SHA256SUMS-v1.1.2.txt / v1.1.1 / v1.1.0 / SHA256SUMS.txt）..."
 $shaFile = $null
 foreach ($cand in @(
+    (Join-Path $Root "release-v1.1.2\SHA256SUMS-v1.1.2.txt"),
+    (Join-Path $Root "SHA256SUMS-v1.1.2.txt"),
     (Join-Path $Root "release-v1.1.1\SHA256SUMS-v1.1.1.txt"),
     (Join-Path $Root "SHA256SUMS-v1.1.1.txt"),
     (Join-Path $Root "release-v1.1.0\SHA256SUMS-v1.1.0.txt"),

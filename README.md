@@ -252,9 +252,9 @@
 
 ---
 
-## Release 产物下载总表（推荐直接下载最新整合版 `v1.1.1`）
+## Release 产物下载总表（推荐直接下载最新整合版 `v1.1.2`）
 
-所有预编译二进制均已整合进 **[Release `v1.1.1`](https://github.com/mistao-ai/huawei-matepad11-2023-dbr-w10-linux/releases/tag/v1.1.1)**（全量自包含、已去重、目录层级统一，使用独立文件名 `SHA256SUMS-v1.1.1.txt` 校验）：
+所有预编译二进制均已整合进 **[Release `v1.1.2`](https://github.com/mistao-ai/huawei-matepad11-2023-dbr-w10-linux/releases/tag/v1.1.2)**（全量自包含、已去重、目录层级统一，使用独立文件名 `SHA256SUMS-v1.1.2.txt` 校验）：
 
 | 文件名 | 用途 | 解压 / 刷入目标 | SHA-256 |
 | :--- | :--- | :--- | :--- |
@@ -264,14 +264,14 @@
 | `dbr-w10-all-extra-modules-6.12.0-v1.1.0.tar.gz` | 全部 **17 个**自编译/修复模块整合去重包（升级 `dbr_pen_probe` v5、`fp5510`、`i2c-qcom-cci`，新增 `fastrpc TASK_FREEZABLE`、`camcc-sm8250` 与 5 个 LPASS/ADSP 休眠模块 + 旁路 `dby-chg.ko`） | `tar -xzf ... -C /usr/lib/modules/6.12.0/` | `1dd23a95a81c020c927efa0f155176f9c7e50e25f28cd3f1fd0a05bc7c2684ab` |
 | `dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz` | Ubuntu 26.04 `libcamera 0.7.0` 已签名 SoftISP 补丁包（含**偏色修复 + 原生后置 CDAF 自动对焦 + 全局 `1x–4x` 实时数字变焦**与双摄调色表） | `tar -xzf ... -C /` | `47db913b1b36b183667944a5b8cd60ffe2338dd655db95aa433e9b94333b5e83` |
 | `dbr-w10-hexagonrpcd-slpi-arm64.tar.gz` | 开源补丁版 `dbr-hexagonrpcd` + `libhexagonrpc.so.0.5`（支持可写 overlay；不含闭源 `persist` 校准） | `tar -xzf ... -C /` | `13262b0378f415a5d45789f6a88b45b087e4ac63bbab6093768b9bb2096a903b` |
-| `SHA256SUMS-v1.1.1.txt` | 以上 6 个文件的统一 SHA-256 校验清单 | `sha256sum -c SHA256SUMS-v1.1.1.txt` | — |
+| `SHA256SUMS-v1.1.2.txt` | 以上 6 个文件的统一 SHA-256 校验清单 | `sha256sum -c SHA256SUMS-v1.1.2.txt` | — |
 
 ---
 
 ## 快速上手指南
 
 > [!TIP]
-> **给 AI 编程助手用户**：Clone 本仓库并下载 Release `v1.1.1` 后，直接让 AI 先阅读根目录的 **`AGENTS.md`** 即可按安全红线与固定流程操作。
+> **给 AI 编程助手用户**：Clone 本仓库并下载 Release `v1.1.2` 后，直接让 AI 先阅读根目录的 **`AGENTS.md`** 即可按安全红线与固定流程操作。
 
 ### 一、准备宿主环境并完成 9008 全量备份（支持 Windows / macOS / Linux，刷机前强制步骤）
 1. 按 [`tools/README.md`](tools/README.md)（macOS / Linux）或 [`tools/README_Windows.md`](tools/README_Windows.md)（Windows）安装 `bkerler/edl` 与 `adb` / `fastboot`；自行准备 SM8250 签名 Firehose Loader 并放入 `firmware/` 目录（详见 [`firmware/README.txt`](firmware/README.txt)）。
@@ -300,14 +300,14 @@
 > **部署前提醒**：如果你的华为 M-Pencil 正吸附在平板侧边磁吸充电位上，请**先取下放到一边**再执行驱动安装与重启，避免驱动/充电服务切换期间带载损伤手写笔！
 
 > [!TIP]
-> **推荐：一条命令全自动一键部署（对齐 Release `v1.1.1`）**  
-> 在平板 Ubuntu 26.04 桌面终端里，将 Release `v1.1.1` 下载到 `./release-v1.1.1/` 后，以**普通桌面用户（勿加 `sudo`）**运行：
+> **推荐：一条命令全自动一键部署（对齐 Release `v1.1.2`）**  
+> 在平板 Ubuntu 26.04 桌面终端里，将 Release `v1.1.2` 下载到 `./release-v1.1.2/` 后，以**普通桌面用户（勿加 `sudo`）**运行：
 > ```bash
 > # 可先 --dry-run 预览全部动作，确认无误后去掉 --dry-run 正式执行：
-> ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.1 --dry-run
-> ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.1
+> ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.2 --dry-run
+> ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.2
 > ```
-> 该脚本会自动校验 `SHA256SUMS-v1.1.1.txt`、安装依赖并加入 `video/input/plugdev` 组、**先自动备份原版 `dby-chg.ko` 至 `/usr/lib/modules/6.12.0/backup-orig/`** 再解压全部 17 个修复模块（如需暂不启用旁路驱动可加 `--skip-bypass`）、安装含原生 CDAF 自动对焦与全局变焦的 SoftISP 包和 `dbr-hexagonrpcd`、编译两个轻量 `.so` 拦截库、合并 `rootfs-overlay/`、启用阶段 3c `s2idle` 挂起与两段式平板休眠（拔电锁屏 10 分钟深睡、充电不断网），最后自动打印验收清单。如需手动逐步执行，可参考下方分步命令：
+> 该脚本会自动校验 `SHA256SUMS-v1.1.2.txt`、安装依赖并加入 `video/input/plugdev` 组、**先自动备份原版 `dby-chg.ko` 至 `/usr/lib/modules/6.12.0/backup-orig/`** 再解压全部 17 个修复模块（如需暂不启用旁路驱动可加 `--skip-bypass`）、安装含原生 CDAF 自动对焦与全局变焦的 SoftISP 包和 `dbr-hexagonrpcd`、编译两个轻量 `.so` 拦截库、合并 `rootfs-overlay/`、启用阶段 3c `s2idle` 挂起与两段式平板休眠（拔电锁屏 10 分钟深睡、充电不断网），最后自动打印验收清单。如需手动逐步执行，可参考下方分步命令：
 
 1. 安装 Ubuntu 26.04 运行依赖并将桌面用户加入 `video`、`input`、`plugdev` 组（`plugdev` 用于免 sudo 切换旁路直供/限充，加组后需重新登录生效）：
    ```bash
@@ -318,9 +318,9 @@
      gstreamer1.0-pipewire gstreamer1.0-plugins-good
    sudo usermod -aG video,input,plugdev "$USER"
    ```
-2. 按顺序解压 `v1.1.1` 内核模块与 `libcamera` SoftISP 补丁包（**先备份原版 `dby-chg.ko` 再覆盖整合修复包**，精确覆盖无重复）：
+2. 按顺序解压 `v1.1.2` 内核模块与 `libcamera` SoftISP 补丁包（**先备份原版 `dby-chg.ko` 再覆盖整合修复包**，精确覆盖无重复）：
    ```bash
-   sha256sum -c SHA256SUMS-v1.1.1.txt
+   sha256sum -c SHA256SUMS-v1.1.2.txt
    sudo tar -xzf modules-6.12.0.tar.gz -C /usr/lib/modules/
    sudo install -d /usr/lib/modules/6.12.0/backup-orig
    sudo cp -a /usr/lib/modules/6.12.0/kernel/drivers/power/supply/dby-chg.ko /usr/lib/modules/6.12.0/backup-orig/dby-chg.ko

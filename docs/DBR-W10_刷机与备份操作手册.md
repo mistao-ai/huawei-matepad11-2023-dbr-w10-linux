@@ -1,10 +1,10 @@
-# 华为 MatePad 11 2023 柔光版（DBR-W10）全流程刷机步骤手册（人机双读版 · v1.1.1）
+# 华为 MatePad 11 2023 柔光版（DBR-W10）全流程刷机步骤手册（人机双读版 · v1.1.2）
 
 > **文档定位**：本手册同时面向 **① 全程手动操作的机主** 与 **② 辅助执行的 AI 编程助手（Antigravity / Claude Code / Codex / Cursor 等）**。  
 > - **手动用户**：直接按「阶段 0 → 阶段 7」顺序操作，每一步均给出明确手法、命令与预期现象。  
 > - **AI 助手**：每个阶段均标注 **`[AI 门禁]`**——只读探测、哈希校验和脚本生成可由 AI 执行；**凡涉及物理按键操作、9008/Fastboot 分区写入、格式化 `userdata`、重登或重启平板，AI 必须暂停并向人类明确说明风险、取得确认后再执行！**
 >
-> **版本同步**：已对齐 **[Release `v1.1.1`](https://github.com/mistao-ai/huawei-matepad11-2023-dbr-w10-linux/releases/tag/v1.1.1)**（阶段 3c 真 `s2idle` + 相机原生 CDAF 自动对焦与全局变焦全量整合版）及根 [`README.md`](../README.md) / [`AGENTS.md`](../AGENTS.md)。
+> **版本同步**：已对齐 **[Release `v1.1.2`](https://github.com/mistao-ai/huawei-matepad11-2023-dbr-w10-linux/releases/tag/v1.1.2)**（阶段 3c 真 `s2idle` + 相机原生 CDAF/变焦 + M-Pencil HPP3 自动纠频 + GJS OSK GNOME 50 稳定性全量整合版）及根 [`README.md`](../README.md) / [`AGENTS.md`](../AGENTS.md)。
 
 ---
 
@@ -51,12 +51,12 @@
    - 一台 macOS 或 Linux 电脑（Windows 用户建议在 Linux 虚拟机/USB 直通环境或已装好 9008 驱动的环境操作；本仓库 `scripts/*.sh` 原生支持 macOS 与 Linux）；
    - 一根**高通 Type-C 9008 工程线（带按键短接开关）** + 一根可靠的普通 USB-C 数据线（Fastboot / UMS 用）。
 2. **安装宿主工具**：按 [`tools/README.md`](../tools/README.md) 安装 `bkerler/edl` 与 Android `platform-tools`（`adb` / `fastboot`）。
-3. **克隆本仓库并下载 Release `v1.1.1` 全部 7 个文件**放入 `./release-v1.1.1/`：
+3. **克隆本仓库并下载 Release `v1.1.2` 全部 7 个文件**放入 `./release-v1.1.2/`：
    ```bash
    git clone https://github.com/mistao-ai/huawei-matepad11-2023-dbr-w10-linux.git
    cd huawei-matepad11-2023-dbr-w10-linux
-   # 从 GitHub Releases v1.1.1 下载全部 7 个文件到 ./release-v1.1.1/ 后校验：
-   (cd release-v1.1.1 && sha256sum -c SHA256SUMS-v1.1.1.txt)
+   # 从 GitHub Releases v1.1.2 下载全部 7 个文件到 ./release-v1.1.2/ 后校验：
+   (cd release-v1.1.2 && sha256sum -c SHA256SUMS-v1.1.2.txt)
    ```
 4. **放置并校验 9008 引导材料（详见 [`firmware/README.txt`](../firmware/README.txt)）**：
 
@@ -145,7 +145,7 @@ HarmonyOS 4.2 / 4.3 已封堵 `adb reboot edl`，请优先使用以下 **Harmony
 > **`[AI 门禁]`**：每次 `fastboot flash` 前，AI 必须打印目标分区名、镜像大小（`reserved3` 必须 `≤ 25,165,824` B）与 SHA-256 并取得确认；**严禁出现 `fastboot flash boot`！**
 
 1. **用本机原厂 `recovery.img` 封装 `u-boot.bin`**：
-   - 拆解阶段 2 备份的 `backups/<时间戳>/priority/recovery.img`（保留原厂 `ramdisk`、`cmdline`、`pagesize`、`os_version` 与地址偏移），仅把 `kernel` 替换为 `gzip -9 -c release-v1.1.1/u-boot.bin`，重新打包为 `recovery-uboot.img`；
+   - 拆解阶段 2 备份的 `backups/<时间戳>/priority/recovery.img`（保留原厂 `ramdisk`、`cmdline`、`pagesize`、`os_version` 与地址偏移），仅把 `kernel` 替换为 `gzip -9 -c release-v1.1.2/u-boot.bin`，重新打包为 `recovery-uboot.img`；
    - 生成禁用校验的 `recovery_vbmeta-disabled.img`（`avbtool make_vbmeta_image --flags 2`）；
    - 准备写入 `misc` 分区的 `boot-recovery` 标志（让 ABL 每次开机自动跳转 `recovery` 里的 U-Boot）。
 2. **在底层 Fastboot 刷入 U-Boot Recovery**：
@@ -155,22 +155,22 @@ HarmonyOS 4.2 / 4.3 已封堵 `adb reboot edl`，请优先使用以下 **Harmony
    # 若尚未置位 misc 的 boot-recovery，按上游指引写入 misc 后重启：
    fastboot reboot
    ```
-3. **刷入 `v1.1.1` 阶段 3c 深度睡眠版 Linux 6.12 FIT 内核到 `reserved3`**：
+3. **刷入 `v1.1.2` 阶段 3c 深度睡眠版 Linux 6.12 FIT 内核到 `reserved3`**：
    - 重启后平板将进入 **U-Boot**，使用音量键/电源键选择进入 U-Boot 的 **Fastboot** 模式；
-   - 确认 `release-v1.1.1/dbr-w10-phase3c-s2idle.itb` 大小为 `22,714,667` B（`< 24 MiB`）、SHA-256 为 `0187dab2a4c796db99d1b1a6ae11e876e7b61e921920fe9e8e34fe9febb06561`，随后执行：
+   - 确认 `release-v1.1.2/dbr-w10-phase3c-s2idle.itb` 大小为 `22,714,667` B（`< 24 MiB`）、SHA-256 为 `0187dab2a4c796db99d1b1a6ae11e876e7b61e921920fe9e8e34fe9febb06561`，随后执行：
      ```bash
-     fastboot flash reserved3 release-v1.1.1/dbr-w10-phase3c-s2idle.itb
+     fastboot flash reserved3 release-v1.1.2/dbr-w10-phase3c-s2idle.itb
      ```
 4. **在 `userdata` 部署 Ubuntu 26.04 LTS ARM64 根文件系统**：
    - 在 U-Boot 菜单选择 **USB Mass Storage (UMS)**，此时平板整个 UFS 会作为外置磁盘挂载到电脑；
    - **极其谨慎核对磁盘路径**，仅对 **`userdata`（`sda40` / ~220 GB）** 格式化为 `ext4`（卷标建议 `ubuntu` / 与 U-Boot `bootcmd` 对齐），**绝对不要动其他任何小分区！**
    - 解压干净的 **Ubuntu 26.04 LTS ARM64** 根文件系统到 `userdata`（或解压小群/网盘分享的脱敏整合镜像，直接跳过后续大部分等待时间）；
-   - 若为官方基础 rootfs，在卸载 UMS 前预先配置好：`/etc/fstab`、创建桌面用户、安装或预置网络/SSH/桌面环境，并将本仓库与 `release-v1.1.1/` 拷贝到用户主目录；
+   - 若为官方基础 rootfs，在卸载 UMS 前预先配置好：`/etc/fstab`、创建桌面用户、安装或预置网络/SSH/桌面环境，并将本仓库与 `release-v1.1.2/` 拷贝到用户主目录；
    - 安全 `sync` 并弹出 UMS 后，在 U-Boot 选择正常启动，平板将首次进入 **Mainline Linux 6.12 + Ubuntu 26.04 ARM64**！
 
 ---
 
-## 七、阶段 5：平板端一键全自动适配（Release `v1.1.1`）
+## 七、阶段 5：平板端一键全自动适配（Release `v1.1.2`）
 
 > **`[AI 门禁]`**：操作前先确认已**取下磁吸充电位上的华为 M-Pencil**；必须以**普通桌面用户（禁止 root）**在平板终端或 SSH 内运行一键脚本；先跑 `--dry-run` 预览，确认内核为 `6.12.0`、`aarch64` 后再正式执行。**绝不在桌面会话内重启 `systemd-logind`！**
 
@@ -178,12 +178,12 @@ HarmonyOS 4.2 / 4.3 已封堵 `adb reboot edl`，请优先使用以下 **Harmony
    ```bash
    cd ~/huawei-matepad11-2023-dbr-w10-linux
    # 第 1 步：先预览（零改动）
-   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.1 --dry-run
+   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.2 --dry-run
    # 第 2 步：正式一键部署（如暂不需要 PM8150B 旁路充电驱动可追加 --skip-bypass）
-   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.1
+   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.2
    ```
    该脚本将自动依次完成：
-   - `SHA256SUMS-v1.1.1.txt` 完整性校验；
+   - `SHA256SUMS-v1.1.2.txt` 完整性校验；
    - 安装全部运行与轻量编译依赖，将用户加入 `video,input,plugdev` 组；
    - 解压 `modules-6.12.0.tar.gz` → **自动备份原版 `dby-chg.ko` 至 `/usr/lib/modules/6.12.0/backup-orig/dby-chg.ko`** → 解压全部 **17 个**修复模块（含 `dbr_pen_probe` v5、`es7243e` 麦克风、旁路 `dby-chg`、`fastrpc TASK_FREEZABLE`、`camcc-sm8250` 与 5 个 LPASS/ADSP 休眠模块）→ `depmod -a 6.12.0` 零重复验证；
    - 安装 Ubuntu 26.04 `libcamera 0.7.0` SoftISP 增强包（含偏色修复 + 原生后置 CDAF 自动对焦 + 全局 `1x–4x` 实时数字变焦）与开源补丁版 `dbr-hexagonrpcd`；

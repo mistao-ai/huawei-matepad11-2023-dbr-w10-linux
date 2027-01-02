@@ -105,6 +105,7 @@ function Test-Has9008Device {
 $Root = Get-BundleRoot -ScriptPath $MyInvocation.MyCommand.Path
 $ImgDir = $null
 foreach ($cand in @(
+    (Join-Path $Root "release-v1.1.2"),
     (Join-Path $Root "release-v1.1.1"),
     (Join-Path $Root "release-v1.1.0"),
     (Join-Path $Root "images"),
@@ -114,6 +115,7 @@ foreach ($cand in @(
     if (Test-Path -LiteralPath $cand) {
         if ((Test-Path -LiteralPath (Join-Path $cand "dbr-w10-phase3c-s2idle.itb")) -or
             (Test-Path -LiteralPath (Join-Path $cand "dbr-w10-fcam-memfix.itb")) -or
+            (Test-Path -LiteralPath (Join-Path $cand "SHA256SUMS-v1.1.2.txt")) -or
             (Test-Path -LiteralPath (Join-Path $cand "SHA256SUMS-v1.1.1.txt")) -or
             (Test-Path -LiteralPath (Join-Path $cand "SHA256SUMS-v1.1.0.txt"))) {
             $ImgDir = $cand
@@ -122,7 +124,7 @@ foreach ($cand in @(
     }
 }
 if (-not $ImgDir) {
-    $ImgDir = Join-Path $Root "release-v1.1.1"
+    $ImgDir = Join-Path $Root "release-v1.1.2"
     if (-not (Test-Path -LiteralPath $ImgDir)) { $ImgDir = $Root }
 }
 
@@ -165,7 +167,7 @@ Write-Host "[OK] fastboot -> $fb"
 
 # 1. Verify FIT kernel image
 if (-not (Test-Path -LiteralPath $FitPath)) {
-    Write-Error "未找到 FIT 内核镜像: $FitPath（请下载 Release v1.1.1 的 dbr-w10-phase3c-s2idle.itb 放入 release-v1.1.1\ 或通过 -FitFile 指定）"
+    Write-Error "未找到 FIT 内核镜像: $FitPath（请下载 Release v1.1.2 的 dbr-w10-phase3c-s2idle.itb 放入 release-v1.1.2\ 或通过 -FitFile 指定）"
     exit 1
 }
 $fitSize = (Get-Item -LiteralPath $FitPath).Length

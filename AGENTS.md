@@ -32,27 +32,27 @@
 10. **刷写内核 / 安装驱动 / 测试休眠前，必须提醒用户先取下磁吸位上的华为 M-Pencil！**
    - 实机开发曾出现带笔刷写/切换驱动与 `s2idle` 深睡测试后，M-Pencil 笔端失灵（光标/触控笔迹无法恢复）的硬件踩坑；AI 助手在指导用户刷写 `reserved3` FIT、安装/替换内核模块（特别是 `s2idle`、`fastrpc`、`dbr_pen_probe`、`dbr-pen-charger` / `CPS8601` 磁吸充电相关驱动）、或执行挂起/强重启测试前，**必须先明确提醒用户把 M-Pencil 从平板磁吸充电位拿下来放一边**，待重启稳定后再放回！
 
-## 2. 一键复用部署流程（对齐 `v1.1.1` 全量整合版）
+## 2. 一键复用部署流程（对齐 `v1.1.2` 全量整合版）
 
 在用户已按 `tools/README.md` 装好 `bkerler/edl` 与 `platform-tools`、自行获取适配的 Firehose/解锁 ABL 并完成 `01_edl_probe_and_backup.sh backup` 的前提下：
 
-1. **下载本仓库 GitHub Release `v1.1.1`（阶段 3c 真 `s2idle` + 相机原生 CDAF/变焦全量整合版）产物并校验**：
+1. **下载本仓库 GitHub Release `v1.1.2`（阶段 3c 真 `s2idle` + 相机原生 CDAF/变焦 + M-Pencil HPP3 自动纠频 + GJS OSK GNOME 50 稳定性全量整合版）产物并校验**：
    - `dbr-w10-phase3c-s2idle.itb`（主线 6.12.0 阶段 3c FIT 镜像，面向 `190` 面板 + `ILITEK_TDDI` 触控，含 OTG + 前摄 HI846 + 内存黑洞修复 + GPU 587 MHz + 阶段 2d 真 DPMS + 阶段 3c 真 `s2idle` / `bi_tcxo=0` 全套补丁）
    - `u-boot.bin`（原版无美化 U-Boot v2026.10，已修正设备型号为 `Huawei MatePad 11 (DBR-W10)`，`noabort` 防误触）
    - `modules-6.12.0.tar.gz`（基础 6.12.0 内核模块，顶层为 `6.12.0/`）
    - `dbr-w10-all-extra-modules-6.12.0-v1.1.0.tar.gz`（去重整合的全部 **17 个**自定义/修复 `.ko`：`dbr_pen_probe.ko` v5、`fp5510.ko`、`hi846.ko`、`s5k3l6.ko`、`v4l2loopback.ko`、`snd-soc-dbr-tfa9874.ko`、`es7243e.ko`、`qcom-camss.ko`、`i2c-qcom-cci.ko`、`dby-chg.ko`、`fastrpc.ko` [TASK_FREEZABLE SLPI 零崩溃]、`camcc-sm8250.ko` 与 5 个 LPASS/ADSP 休眠模块）
    - `dbr-w10-libcamera-0.7.0-softisp-fix-arm64.tar.gz`（Ubuntu 26.04 `libcamera 0.7.0-1ubuntu2` 已签名 SoftISP 补丁库：含偏色修复 + 原生后置 CDAF 自动对焦 + 全局 `1x–4x` 实时数字变焦 + 双摄 5 色温 `hi846.yaml` / `s5k3l6.yaml`）
    - `dbr-w10-hexagonrpcd-slpi-arm64.tar.gz`（开源补丁版 `dbr-hexagonrpcd` + `libhexagonrpc.so.0.5`，不含闭源 `persist` 校准）
-   - 先运行 `sha256sum -c SHA256SUMS-v1.1.1.txt` 全部校验通过。
+   - 先运行 `sha256sum -c SHA256SUMS-v1.1.2.txt` 全部校验通过。
 
 2. **底层引导与系统安装**：
    - 按 `docs/DBR-W10_刷机与备份操作手册.md` 通过 9008 刷入解锁 ABL → 用本机原厂 `recovery.img` 封装 `u-boot.bin` 后通过 Fastboot 刷入 `recovery` 与 `recovery_vbmeta` → 将 `dbr-w10-phase3c-s2idle.itb` 刷入 `reserved3` → 在 `userdata` 部署 Ubuntu 26.04 ARM64 rootfs。
 
 3. **平板端一键全自动部署（推荐）**：
-   - 将上述 Release `v1.1.1` 产物放入仓库目录 `./release-v1.1.1/`，以**普通桌面用户**在平板执行：
+   - 将上述 Release `v1.1.2` 产物放入仓库目录 `./release-v1.1.2/`，以**普通桌面用户**在平板执行：
    ```bash
-   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.1 --dry-run
-   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.1
+   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.2 --dry-run
+   ./scripts/install-all-on-tablet.sh --release-dir ./release-v1.1.2
    ```
    - 该脚本会自动完成依赖安装、`video/input/plugdev` 加组、**备份原版 `dby-chg.ko` 至 `backup-orig/`**、解压 17 个修复模块、安装 SoftISP / `dbr-hexagonrpcd`、编译 `libdbr-no-dpms.so` 与 `libdbr-stylus-cursor.so`、合并 `rootfs-overlay/`、启用阶段 3c `s2idle` 两段式休眠（拔电锁屏 10 分钟深睡、充电不断网）与扩展服务（且绝不在线重启 `systemd-logind`）。如需暂保留原版充电模块，可传 `--skip-bypass`；若需手动分步部署，见下方命令：
 
