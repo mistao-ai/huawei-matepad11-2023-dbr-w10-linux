@@ -6,13 +6,17 @@ Combines:
 - 240 Hz ILITEK_TDDI raw pen AFE frames from /proc/dbr_pen_frame
   (sub-pixel log-Gaussian Tip X/Y + Ring Tilt X/Y, 12x32 + 8x50 = 784 words)
 - M-Pencil 2nd Gen BLE HID over BlueZ D-Bus (char0018: 0x55 4096-level
-  pressure, 0x02 barrel double-tap KEY_F20; char003a: 0xfe42 keepalive)
+  pressure, 0x02 barrel double-tap KEY_F20; char0038: 0xfe41 HPP3 init &
+  frequency sync; char003a: 0xfe42 keepalive)
 Into a single Linux uinput direct-input graphics tablet ("DBR-W10 M-Pencil 2").
 
-v3.3: quiet reconnect policy - trusted pens rely on BlueZ passive auto-connect;
-active Device1.Connect() only once on magnetic-charger attach (or for untrusted pens).
+v3.4: adds M-Pencil 2nd Gen HPP3 (0xfe41) initialization handshake (timestamp,
+capability, attach/detach, screen bright/dark, DBR-W10 W358AX1300/1100 Incell
+sync parameters, and TX1/TX2 frequency lock 205/174 [0xcd, 0xae]) plus automatic
+frequency-drift self-healing when 0x55/0x58 reports a mismatched TX frequency.
 """
 
+from collections import deque
 import fcntl
 import glob
 import math
@@ -35,7 +39,22 @@ ENV_PEN_MAC = os.environ.get("DBR_PEN_MAC", "").strip()
 UUID_HID_SERVICE_PREFIX = "00001812"
 UUID_HID_REPORT_PREFIX = "00002a4d"
 UUID_VENDOR_SERVICE_PREFIX = "0000fe40"
+UUID_VENDOR_WRITE_EXACT = "0000fe41-cc7a-482a-984a-7f2ed5b3e512"
 UUID_VENDOR_KEEPALIVE_PREFIX = "0000fe42"
+
+# DBR-W10 ILITEK TDDI (W358AX1300 / W358AX1100) active-pen HPP3 sync parameters.
+# Panel detect freq indices are (TX1=205/0xcd, TX2=174/0xae) -> ILITEK tail (0xcc, 0xad).
+HPP_TARGET_TX1 = 0xCD
+HPP_TARGET_TX2 = 0xAE
+HPP_CMD_TP_PARAM_W358 = bytes.fromhex("53 0f 33 33 33 33 fd 02 12 04 58 02 1a 41 0f 01 02")
+HPP_CMD_SET_FREQ = bytes([0x40, 0x03, 0x03, HPP_TARGET_TX1, HPP_TARGET_TX2])
+HPP_CMD_ATTACH_DETACHED = bytes([0x49, 0x01, 0x00])
+HPP_CMD_ATTACH_ATTACHED = bytes([0x49, 0x01, 0x01])
+HPP_CMD_BRIGHT_ON = bytes([0x59, 0x02, 0x03, 0x00])
+HPP_CMD_BRIGHT_OFF = bytes([0x59, 0x02, 0x02, 0x00])
+MBB_CMD_SUPPORT_FEATURE = bytes([0x2D, 0x06, 0x01, 0x01, 0x01])
+HPP_WRITE_INTERVAL_MS = 80
+HPP_FREQ_RESYNC_COOLDOWN_SEC = 3.0
 
 PROC_CMD = "/proc/dbr_pen_cmd"
 PROC_FRAME = "/proc/dbr_pen_frame"
@@ -66,15 +85,28 @@ def is_screen_off():
         return False
 
 
-def read_charger_attach_seq():
+def build_mbb_timestamp_cmd():
+    now_ms = int(time.time() * 1000)
+    ms_be = struct.pack(">Q", now_ms)[2:]
+    tz_min = int(round(time.localtime().tm_gmtoff / 60.0))
+    tz_sign = 0x00 if tz_min > 0 else 0x01
+    tz_qtr = min(255, abs(tz_min) // 15)
+    return bytes([0x2D, 0x03, 0x01, 0x06]) + ms_be + bytes([0x02, 0x02, tz_sign, tz_qtr])
+
+
+def read_charger_status():
+    attach_seq = ""
+    pen_attached = False
     try:
         with open(CHARGER_STATUS_PATH, "r") as f:
             for line in f:
                 if line.startswith("attach_seq="):
-                    return line.split("=", 1)[1].strip()
+                    attach_seq = line.split("=", 1)[1].strip()
+                elif line.startswith("pen_attached="):
+                    pen_attached = line.split("=", 1)[1].strip() == "1"
     except OSError:
         pass
-    return ""
+    return attach_seq, pen_attached
 
 # Native portrait screen space (1600x2560) x10 sub-pixel
 # (GNOME Mutter rotates both ILITEK_TDDI and uinput ID_INPUT_TABLET by DSI-1's 90° CCW orientation)
@@ -377,6 +409,8 @@ class MPencilDaemon:
         self.system_sleeping = False
         self._pre_sleep_cb = None
         self._post_wake_cb = None
+        self._resync_freq_cb = None
+        self._last_freq_resync_ts = 0.0
         self.pen_in_prox = False
         self.active_tool = BTN_TOOL_PEN
         self.eraser_mode = False
@@ -441,9 +475,19 @@ class MPencilDaemon:
         self.stylus.flush()
         self._last_emitted = sig
 
+    def _check_pen_freq(self, tx1, tx2, now):
+        if tx1 and tx2 and (tx1 != HPP_TARGET_TX1 or tx2 != HPP_TARGET_TX2):
+            if now - self._last_freq_resync_ts >= HPP_FREQ_RESYNC_COOLDOWN_SEC:
+                self._last_freq_resync_ts = now
+                cb = self._resync_freq_cb
+                if cb is not None:
+                    cb(tx1, tx2)
+
     def on_ble_hid(self, val):
         now = time.monotonic()
         if len(val) >= 17 and val[0] == 0x55:
+            # Bytes [1..2] report current pen TX1/TX2 frequencies; self-heal if drifted
+            self._check_pen_freq(val[1], val[2], now)
             # 4 signed 16-bit pressure samples at offsets 3,5,7,9; use newest sample [3]
             p = struct.unpack_from("<4h", val, 3)[3]
             if p < 0:
@@ -461,6 +505,13 @@ class MPencilDaemon:
                 # duplicate-XY event flooding in GTK/GIMP.
                 if edge and self.pen_in_prox:
                     self._emit_frame_locked()
+        elif len(val) >= 7 and val[0] == 0x58:
+            # DevInfo report: [4]=HPP ver, [5]=TX1 freq, [6]=TX2 freq
+            self._check_pen_freq(val[5], val[6], now)
+        elif len(val) >= 5 and val[0] == 0x57:
+            log("M-Pencil freq ack: [0x%02x,0x%02x] -> [0x%02x,0x%02x]" % (
+                val[1], val[2], val[3], val[4]
+            ))
         elif len(val) >= 4 and val[0] == 0x02 and val[3] == 0x6F:
             # Barrel double-tap sends KEY_F20 (0x6f) twice within ~15ms
             with self.state_lock:
@@ -477,7 +528,7 @@ class MPencilDaemon:
             om = dbus.Interface(bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
             objects = om.GetManagedObjects()
         except dbus.DBusException:
-            return None, False, False, False, set(), set()
+            return None, False, False, False, set(), set(), None
 
         override_mac = ENV_PEN_MAC.upper().replace("-", ":") if ENV_PEN_MAC else ""
         candidates = []
@@ -507,7 +558,7 @@ class MPencilDaemon:
                 candidates.append((score, str(path), paired, connected, resolved))
 
         if not candidates:
-            return None, False, False, False, set(), set()
+            return None, False, False, False, set(), set(), None
 
         candidates.sort(key=lambda x: x[0], reverse=True)
         _, dev_path, paired, connected, resolved = candidates[0]
@@ -529,6 +580,7 @@ class MPencilDaemon:
 
         hid_report_chars = set()
         keepalive_chars = set()
+        vendor_write_char = None
         for path, ifaces in objects.items():
             cpath = str(path)
             if not cpath.startswith(prefix):
@@ -539,6 +591,12 @@ class MPencilDaemon:
             cuuid = str(chr_i.get("UUID", "")).lower()
             flags = [str(f).lower() for f in chr_i.get("Flags", [])]
             svc_path = str(chr_i.get("Service", ""))
+            if (
+                cuuid == UUID_VENDOR_WRITE_EXACT
+                and ("write-without-response" in flags or "write" in flags)
+                and (not vendor_services or svc_path in vendor_services)
+            ):
+                vendor_write_char = cpath
             if "notify" not in flags:
                 continue
             if cuuid.startswith(UUID_HID_REPORT_PREFIX) and (not hid_services or svc_path in hid_services):
@@ -546,7 +604,7 @@ class MPencilDaemon:
             elif cuuid.startswith(UUID_VENDOR_KEEPALIVE_PREFIX) and (not vendor_services or svc_path in vendor_services):
                 keepalive_chars.add(cpath)
 
-        return dev_path, paired, connected, resolved, hid_report_chars, keepalive_chars
+        return dev_path, paired, connected, resolved, hid_report_chars, keepalive_chars, vendor_write_char
 
     def _pen_trusted(self, bus, dev_path):
         try:
@@ -562,6 +620,10 @@ class MPencilDaemon:
         active_dev_path = [None]
         active_dev_paired = [False]
         hid_report_paths = [set()]
+        vendor_write_path = [None]
+        hpp_inited = [False]
+        hpp_queue = deque()
+        hpp_timer_id = [0]
 
         poll_tick = [0]
         inhibit_fd = [None]
@@ -573,7 +635,85 @@ class MPencilDaemon:
         pending_wake_reconnect = [False]
         wake_grace_until = [0.0]
         last_screen_off = [is_screen_off()]
-        last_attach_seq = [read_charger_attach_seq()]
+        init_seq, init_attached = read_charger_status()
+        last_attach_seq = [init_seq]
+        last_pen_attached = [init_attached]
+
+        def clear_hpp_queue():
+            hpp_queue.clear()
+            if hpp_timer_id[0]:
+                GLib.source_remove(hpp_timer_id[0])
+                hpp_timer_id[0] = 0
+
+        def write_hpp_cmd_now(payload, timeout=1.5):
+            vw = vendor_write_path[0]
+            if not vw:
+                return False
+            try:
+                ch = dbus.Interface(bus.get_object("org.bluez", vw), "org.bluez.GattCharacteristic1")
+                ch.WriteValue(
+                    dbus.Array([dbus.Byte(b) for b in payload], signature="y"),
+                    {"type": dbus.String("command")},
+                    timeout=timeout,
+                )
+                return True
+            except dbus.DBusException as e:
+                log("HPP3 write %s failed: %s" % (payload[:2].hex(), e))
+                return False
+
+        def pump_hpp_queue():
+            hpp_timer_id[0] = 0
+            if self.stop_evt.is_set() or self.system_sleeping or not self.bt_connected:
+                hpp_queue.clear()
+                return False
+            if not hpp_queue:
+                return False
+            payload = hpp_queue.popleft()
+            write_hpp_cmd_now(payload)
+            if hpp_queue:
+                hpp_timer_id[0] = GLib.timeout_add(HPP_WRITE_INTERVAL_MS, pump_hpp_queue)
+            return False
+
+        def enqueue_hpp_cmds(cmds, tag=None):
+            if not vendor_write_path[0] or not self.bt_connected or self.system_sleeping:
+                return
+            for cmd in cmds:
+                hpp_queue.append(cmd)
+            if tag:
+                log("HPP3 queued (%s, %d cmds)" % (tag, len(cmds)))
+            if not hpp_timer_id[0]:
+                hpp_timer_id[0] = GLib.timeout_add(30, pump_hpp_queue)
+
+        def queue_hpp_init(reason, cur_screen_off, cur_attached):
+            cmds = [
+                build_mbb_timestamp_cmd(),
+                MBB_CMD_SUPPORT_FEATURE,
+                HPP_CMD_ATTACH_ATTACHED if cur_attached else HPP_CMD_ATTACH_DETACHED,
+                HPP_CMD_BRIGHT_OFF if cur_screen_off else HPP_CMD_BRIGHT_ON,
+                HPP_CMD_TP_PARAM_W358,
+                HPP_CMD_SET_FREQ,
+            ]
+            enqueue_hpp_cmds(cmds, tag="%s/W358/freq=0x%02x,0x%02x" % (
+                reason, HPP_TARGET_TX1, HPP_TARGET_TX2
+            ))
+
+        def queue_hpp_resync(tx1, tx2):
+            if not self.bt_connected or self.system_sleeping or not vendor_write_path[0]:
+                return False
+            _, cur_attached = read_charger_status()
+            cur_off = is_screen_off()
+            log("M-Pencil freq mismatch (0x%02x,0x%02x != 0x%02x,0x%02x) -> auto re-syncing via 0xfe41" % (
+                tx1, tx2, HPP_TARGET_TX1, HPP_TARGET_TX2
+            ))
+            cmds = []
+            if not cur_attached:
+                cmds.append(HPP_CMD_ATTACH_DETACHED)
+            if not cur_off:
+                cmds.append(HPP_CMD_BRIGHT_ON)
+            cmds.append(HPP_CMD_TP_PARAM_W358)
+            cmds.append(HPP_CMD_SET_FREQ)
+            enqueue_hpp_cmds(cmds, tag="freq-resync")
+            return False
 
         def acquire_sleep_inhibitor():
             if inhibit_fd[0] is not None:
@@ -650,7 +790,7 @@ class MPencilDaemon:
             if connect_in_flight[0]:
                 return False
 
-            dev_path, paired, conn, _resolved, _hc, _kc = self._discover_pen_bluez(bus)
+            dev_path, paired, conn, _resolved, _hc, _kc, _vw = self._discover_pen_bluez(bus)
             if dev_path:
                 active_dev_path[0] = dev_path
                 active_dev_paired[0] = paired
@@ -721,6 +861,8 @@ class MPencilDaemon:
         def handle_pre_sleep(source):
             self.system_sleeping = True
             cancel_reconnect()
+            clear_hpp_queue()
+            hpp_inited[0] = False
             pending_wake_reconnect[0] = False
             wake_grace_until[0] = 0.0
             with self.state_lock:
@@ -728,6 +870,7 @@ class MPencilDaemon:
 
             dev_path = active_dev_path[0]
             if self.bt_connected and dev_path:
+                write_hpp_cmd_now(HPP_CMD_BRIGHT_OFF, timeout=0.6)
                 send_ilitek_cmd("a6 00")
                 try:
                     dev = dbus.Interface(bus.get_object("org.bluez", dev_path), "org.bluez.Device1")
@@ -758,8 +901,14 @@ class MPencilDaemon:
                 # schedule_reconnect() logs its own decision (attempt / passive-wait, once)
                 schedule_reconnect(source, reset_backoff=True)
             elif was_conn:
-                # Only re-arm ILITEK if already connected (try_subscribe already sent a6 01 on new conn)
+                # Only re-arm ILITEK & HPP3 if already connected (new conn already runs full init)
                 send_ilitek_cmd("a6 01")
+                _, cur_attached = read_charger_status()
+                enqueue_hpp_cmds([
+                    HPP_CMD_ATTACH_ATTACHED if cur_attached else HPP_CMD_ATTACH_DETACHED,
+                    HPP_CMD_BRIGHT_ON,
+                    HPP_CMD_SET_FREQ,
+                ], tag="post-wake")
             return False
 
         def on_prepare_for_sleep(sleeping):
@@ -773,12 +922,18 @@ class MPencilDaemon:
             poll_tick[0] += 1
             cur_screen_off = is_screen_off()
             woke_screen = last_screen_off[0] and (not cur_screen_off)
+            went_screen_off = (not last_screen_off[0]) and cur_screen_off
             last_screen_off[0] = cur_screen_off
 
-            cur_attach_seq = read_charger_attach_seq()
+            cur_attach_seq, cur_pen_attached = read_charger_status()
             attach_changed = bool(cur_attach_seq) and (cur_attach_seq != last_attach_seq[0])
+            attach_state_changed = (cur_pen_attached != last_pen_attached[0])
             if cur_attach_seq:
                 last_attach_seq[0] = cur_attach_seq
+            last_pen_attached[0] = cur_pen_attached
+
+            if went_screen_off and self.bt_connected and not self.system_sleeping:
+                enqueue_hpp_cmds([HPP_CMD_BRIGHT_OFF], tag="screen-off")
 
             if woke_screen and not self.system_sleeping:
                 force = True
@@ -788,20 +943,33 @@ class MPencilDaemon:
                     return not self.stop_evt.is_set()
                 if attach_changed and not self.bt_connected:
                     schedule_reconnect("charger-attach", reset_backoff=True)
-                if self.bt_connected and subscribed and (poll_tick[0] % 4 != 0):
+                if attach_state_changed and self.bt_connected and vendor_write_path[0]:
+                    if cur_pen_attached:
+                        enqueue_hpp_cmds([HPP_CMD_ATTACH_ATTACHED], tag="charger-attach")
+                    else:
+                        enqueue_hpp_cmds(
+                            [HPP_CMD_ATTACH_DETACHED, HPP_CMD_BRIGHT_ON, HPP_CMD_SET_FREQ],
+                            tag="charger-detach",
+                        )
+                if self.bt_connected and subscribed and hpp_inited[0] and (poll_tick[0] % 4 != 0):
                     return not self.stop_evt.is_set()
 
-            dev_path, paired, conn, resolved, hid_chars, ka_chars = self._discover_pen_bluez(bus)
+            dev_path, paired, conn, resolved, hid_chars, ka_chars, vw_char = self._discover_pen_bluez(bus)
 
             if dev_path != active_dev_path[0]:
                 if dev_path:
                     log("discovered M-Pencil device: %s (paired=%s)" % (dev_path, paired))
                 active_dev_path[0] = dev_path
+                vendor_write_path[0] = None
+                hpp_inited[0] = False
+                clear_hpp_queue()
                 subscribed.clear()
             active_dev_paired[0] = paired
 
             if hid_chars:
                 hid_report_paths[0] = set(hid_chars)
+            if vw_char:
+                vendor_write_path[0] = vw_char
 
             was_conn = self.bt_connected
             self.bt_connected = bool(conn)
@@ -811,11 +979,14 @@ class MPencilDaemon:
                 reconnect_idx[0] = 0
                 pending_wake_reconnect[0] = False
                 passive_wait_logged[0] = False
+                hpp_inited[0] = False
                 log("M-Pencil connected (%s)" % dev_path)
                 send_ilitek_cmd("a6 01")
                 sent_a6_now = True
             elif not conn and was_conn:
                 log("M-Pencil disconnected")
+                hpp_inited[0] = False
+                clear_hpp_queue()
                 subscribed.clear()
                 with self.state_lock:
                     self._emit_leave_locked()
@@ -841,6 +1012,24 @@ class MPencilDaemon:
                         log("BLE notify retry %s: %s" % (p.rsplit("/", 1)[-1], e))
                 if (newly_notifying or woke_screen) and not sent_a6_now:
                     send_ilitek_cmd("a6 01")
+                if vendor_write_path[0]:
+                    if not hpp_inited[0]:
+                        hpp_inited[0] = True
+                        queue_hpp_init("connect", cur_screen_off, cur_pen_attached)
+                    elif woke_screen:
+                        enqueue_hpp_cmds([
+                            HPP_CMD_ATTACH_ATTACHED if cur_pen_attached else HPP_CMD_ATTACH_DETACHED,
+                            HPP_CMD_BRIGHT_ON,
+                            HPP_CMD_SET_FREQ,
+                        ], tag="screen-wake")
+                    elif attach_state_changed:
+                        if cur_pen_attached:
+                            enqueue_hpp_cmds([HPP_CMD_ATTACH_ATTACHED], tag="charger-attach")
+                        elif not cur_screen_off:
+                            enqueue_hpp_cmds(
+                                [HPP_CMD_ATTACH_DETACHED, HPP_CMD_BRIGHT_ON, HPP_CMD_SET_FREQ],
+                                tag="charger-detach",
+                            )
             elif (not conn) and paired and (not cur_screen_off) and (not self.system_sleeping):
                 if woke_screen or pending_wake_reconnect[0]:
                     pending_wake_reconnect[0] = False
@@ -871,6 +1060,7 @@ class MPencilDaemon:
 
         self._pre_sleep_cb = lambda: GLib.idle_add(handle_pre_sleep, "SIGUSR1")
         self._post_wake_cb = lambda: GLib.idle_add(handle_post_wake, "SIGUSR2")
+        self._resync_freq_cb = lambda t1, t2: GLib.idle_add(queue_hpp_resync, t1, t2)
 
         acquire_sleep_inhibitor()
         try_subscribe(force=True)
@@ -884,6 +1074,7 @@ class MPencilDaemon:
             loop.run()
         finally:
             cancel_reconnect()
+            clear_hpp_queue()
             release_sleep_inhibitor()
 
     def spi_worker(self):
