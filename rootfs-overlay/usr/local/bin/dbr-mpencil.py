@@ -8,6 +8,9 @@ Combines:
 - M-Pencil 2nd Gen BLE HID over BlueZ D-Bus (char0018: 0x55 4096-level
   pressure, 0x02 barrel double-tap KEY_F20; char003a: 0xfe42 keepalive)
 Into a single Linux uinput direct-input graphics tablet ("DBR-W10 M-Pencil 2").
+
+v3.3: quiet reconnect policy - trusted pens rely on BlueZ passive auto-connect;
+active Device1.Connect() only once on magnetic-charger attach (or for untrusted pens).
 """
 
 import fcntl
@@ -39,6 +42,20 @@ PROC_FRAME = "/proc/dbr_pen_frame"
 BL_POWER_PATH = "/sys/class/backlight/rt4539-backlight/bl_power"
 CHARGER_STATUS_PATH = "/run/dbr-pen-charger/status"
 RECONNECT_BACKOFF_SECS = (1.5, 4.0, 10.0, 20.0)
+
+# v3.3 reconnect policy:
+# BlueZ keeps a *Trusted* LE HoG pen on passive auto-connect even after our pre-sleep
+# Device1.Disconnect() (only untrusted devices get disable_auto_connect), so the pen
+# reconnects by itself the moment it wakes up and advertises (tap / pick up / magnet).
+# Field logs 12-27..01-02: 278 blind active Connect() attempts on screen-wake/startup/
+# post-wake -> 0 successes, while all 57 real connections came in passively.
+# Now: no active connect for trusted pens, except ONE long-timeout attempt when the pen
+# is attached to the magnetic charger (it is awake & in range). Untrusted pens get one
+# Connect() to re-arm BlueZ auto-connect.
+# Set DBR_PEN_ACTIVE_RECONNECT=1 to restore the legacy 4-step backoff on every trigger.
+LEGACY_ACTIVE_RECONNECT = os.environ.get("DBR_PEN_ACTIVE_RECONNECT", "").strip() == "1"
+CONNECT_DBUS_TIMEOUT_SEC = 45.0   # > kernel L2CAP LE connect timeout (40 s): get BlueZ's real result, no NoReply
+ACTIVE_CONNECT_REASONS = ("charger-attach",)
 
 
 def is_screen_off():
@@ -531,6 +548,13 @@ class MPencilDaemon:
 
         return dev_path, paired, connected, resolved, hid_report_chars, keepalive_chars
 
+    def _pen_trusted(self, bus, dev_path):
+        try:
+            props = dbus.Interface(bus.get_object("org.bluez", dev_path), "org.freedesktop.DBus.Properties")
+            return bool(props.Get("org.bluez.Device1", "Trusted"))
+        except dbus.DBusException:
+            return True  # unknown -> assume trusted (no blind connect spam)
+
     def ble_worker(self):
         DBusGMainLoop(set_as_default=True)
         bus = dbus.SystemBus()
@@ -543,6 +567,8 @@ class MPencilDaemon:
         inhibit_fd = [None]
         reconnect_timer_id = [0]
         reconnect_idx = [0]
+        reconnect_limit = [len(RECONNECT_BACKOFF_SECS)]
+        passive_wait_logged = [False]
         connect_in_flight = [False]
         pending_wake_reconnect = [False]
         wake_grace_until = [0.0]
@@ -581,12 +607,30 @@ class MPencilDaemon:
                 GLib.source_remove(reconnect_timer_id[0])
                 reconnect_timer_id[0] = 0
 
+        def reconnect_budget(reason):
+            if LEGACY_ACTIVE_RECONNECT:
+                return len(RECONNECT_BACKOFF_SECS)
+            if reason in ACTIVE_CONNECT_REASONS:
+                return 1
+            dev_path = active_dev_path[0]
+            if dev_path and not self._pen_trusted(bus, dev_path):
+                return 1
+            return 0
+
         def schedule_reconnect(reason, reset_backoff=False):
             if self.stop_evt.is_set() or self.system_sleeping or self.bt_connected:
                 return
             if reset_backoff:
+                budget = reconnect_budget(reason)
+                if budget == 0:
+                    if not passive_wait_logged[0]:
+                        passive_wait_logged[0] = True
+                        log("%s: M-Pencil is trusted -> waiting for BlueZ passive auto-connect "
+                            "(tap the pen or attach it to the magnet to wake it)" % reason)
+                    return
+                reconnect_limit[0] = budget
                 reconnect_idx[0] = 0
-            if reconnect_idx[0] >= len(RECONNECT_BACKOFF_SECS):
+            if reconnect_idx[0] >= reconnect_limit[0]:
                 return
             cancel_reconnect()
             delay_s = RECONNECT_BACKOFF_SECS[reconnect_idx[0]]
@@ -620,7 +664,7 @@ class MPencilDaemon:
             reconnect_idx[0] = attempt_no
             connect_in_flight[0] = True
             log("auto-reconnect attempt %d/%d (%s): %s" % (
-                attempt_no, len(RECONNECT_BACKOFF_SECS), reason, dev_path.rsplit("/", 1)[-1]
+                attempt_no, reconnect_limit[0], reason, dev_path.rsplit("/", 1)[-1]
             ))
 
             def on_conn_ok():
@@ -641,7 +685,8 @@ class MPencilDaemon:
                     # BlueZ already has an active LE connect attempt in flight; wait politely
                     log("auto-reconnect already in progress (%s), backing off" % reason)
                     if (
-                        not self.bt_connected
+                        LEGACY_ACTIVE_RECONNECT
+                        and not self.bt_connected
                         and not self.system_sleeping
                         and not is_screen_off()
                         and reconnect_idx[0] < len(RECONNECT_BACKOFF_SECS)
@@ -652,7 +697,11 @@ class MPencilDaemon:
                             reason,
                         )
                     return
-                log("auto-reconnect failed (%s): %s" % (reason, err_s))
+                log("auto-reconnect failed (%s): %s" % (reason, err_s[:160]))
+                if reconnect_idx[0] >= reconnect_limit[0]:
+                    log("auto-reconnect (%s): pen not reachable, stop active connect; "
+                        "passive auto-connect stays armed" % reason)
+                    return
                 if not self.bt_connected and not self.system_sleeping and not is_screen_off():
                     schedule_reconnect(reason, reset_backoff=False)
 
@@ -661,7 +710,7 @@ class MPencilDaemon:
                 dev.Connect(
                     reply_handler=on_conn_ok,
                     error_handler=on_conn_err,
-                    timeout=10.0,
+                    timeout=CONNECT_DBUS_TIMEOUT_SEC,
                 )
             except dbus.DBusException as e:
                 connect_in_flight[0] = False
@@ -706,7 +755,7 @@ class MPencilDaemon:
             was_conn = self.bt_connected
             try_subscribe(force=True)
             if not self.bt_connected:
-                log("post-wake (%s): scheduling M-Pencil auto-reconnect" % source)
+                # schedule_reconnect() logs its own decision (attempt / passive-wait, once)
                 schedule_reconnect(source, reset_backoff=True)
             elif was_conn:
                 # Only re-arm ILITEK if already connected (try_subscribe already sent a6 01 on new conn)
@@ -761,6 +810,7 @@ class MPencilDaemon:
                 cancel_reconnect()
                 reconnect_idx[0] = 0
                 pending_wake_reconnect[0] = False
+                passive_wait_logged[0] = False
                 log("M-Pencil connected (%s)" % dev_path)
                 send_ilitek_cmd("a6 01")
                 sent_a6_now = True

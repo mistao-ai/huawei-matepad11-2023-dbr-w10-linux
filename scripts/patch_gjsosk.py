@@ -7,6 +7,11 @@
    - Fixes snapMovement monitor.height typo, clamps inside screen bounds, gentle 14px edge snap
    - Remembers user-dragged position across reopen until rotation/refresh
    - Preserves null-actor guard (line 753) and double-destroy fix (line 597)
+   - GNOME 50 stability fixes (apply_gnome50_stability_fixes): no null-object errors when the
+     keyboard is toggled before init / after destroy, debounced Settings button (single native
+     click, no rejected openPreferences() promise, no key-repeat), race-free refresh()/reload,
+     balanced unredirect, Uint8Array-safe JSON parsing
+3) Patches prefs.js (zh_CN labels, instance gettext, Uint8Array-safe JSON parsing)
 """
 
 import json
@@ -756,8 +761,242 @@ def patch_extension_js():
     assert old_touch in s, "vfunc_touch_event block not found"
     s = s.replace(old_touch, new_touch, 1)
 
+    s = apply_gnome50_stability_fixes(s)
+
     open(EXT_JS, "w", encoding="utf-8").write(s)
     print(f"Patched {EXT_JS} cleanly ({len(s)} bytes)")
+
+
+def _sub(s, old, new, count=1, label=""):
+    found = s.count(old)
+    assert found == count, f"{label or old[:60]!r}: expected {count} match(es), found {found}"
+    return s.replace(old, new)
+
+
+def apply_gnome50_stability_fixes(s):
+    """GNOME 50 stability fixes (2027-01-02):
+    - keyboard toggled/shown before (re)initialisation or after destroy -> null-object exceptions
+    - Settings button: rapid/double taps left an unhandled rejected openPreferences() promise
+    - Settings button fired twice on touch (touch-event + button-press) and was wired into key repeat
+    - overlapping refresh() on reload / monitor change raced and dropped or duplicated the keyboard
+    - unbalanced disable_unredirect()/enable_unredirect() across open/close/destroy
+    - GLib.file_get_contents() returns Uint8Array on GJS 1.8x: decode before JSON.parse
+    """
+    fixes = [
+        ("open-prefs menu",
+         "            () => this.extensionObject.openPreferences());",
+         "            () => this.extensionObject.openPrefs());"),
+        ("toggle guard",
+         "    _toggleKeyboard(instant = false) {\n        if (!this.Keyboard.opened) {",
+         "    _toggleKeyboard(instant = false) {\n"
+         "        if (!this.Keyboard || this.Keyboard._kbDestroyed) {\n"
+         "            if (this.openBit)\n"
+         "                this._pendingVisible = !this._pendingVisible;\n"
+         "            return;\n"
+         "        }\n"
+         "        if (!this.Keyboard.opened) {"),
+        ("openInterval restack",
+         "            if (this.Keyboard != null) {\n"
+         "                if (global.stage.key_focus == this.Keyboard && this.Keyboard.prevKeyFocus != null) {\n"
+         "                    global.stage.key_focus = this.Keyboard.prevKeyFocus\n"
+         "                }\n"
+         "                this.Keyboard.get_parent().set_child_at_index(this.Keyboard, this.Keyboard.get_parent().get_n_children() - 1);\n"
+         "                this.Keyboard.set_child_at_index(this.Keyboard.box, this.Keyboard.get_n_children() - 1);\n",
+         "            if (this.Keyboard != null && !this.Keyboard._kbDestroyed) {\n"
+         "                if (global.stage.key_focus == this.Keyboard && this.Keyboard.prevKeyFocus != null) {\n"
+         "                    global.stage.key_focus = this.Keyboard.prevKeyFocus\n"
+         "                }\n"
+         "                const parent = this.Keyboard.get_parent();\n"
+         "                if (this.Keyboard.visible && parent && parent.get_last_child() !== this.Keyboard)\n"
+         "                    parent.set_child_above_sibling(this.Keyboard, null);\n"
+         "                if (this.Keyboard.visible && this.Keyboard.get_last_child() !== this.Keyboard.box &&\n"
+         "                    this.Keyboard.box.get_parent() === this.Keyboard)\n"
+         "                    this.Keyboard.set_child_above_sibling(this.Keyboard.box, null);\n"),
+        ("openPrefs debounce",
+         "        this.openPrefs = () => { this.openPreferences() }\n",
+         "        // Shell 50's openPreferences() discards the D-Bus promise.\n"
+         "        // Keep our own request so a second tap cannot leave a rejected promise.\n"
+         "        let busy = false;\n"
+         "        let lastRequest = -Infinity;\n"
+         "        this.openPrefs = async () => {\n"
+         "            const now = GLib.get_monotonic_time();\n"
+         "            if (!this.settings || !Main.sessionMode.allowSettings || busy ||\n"
+         "                now - lastRequest < 800000)\n"
+         "                return;\n"
+         "            lastRequest = now;\n"
+         "            busy = true;\n"
+         "            try {\n"
+         "                await Gio.DBus.session.call(\n"
+         "                    'org.gnome.Shell.Extensions', '/org/gnome/Shell/Extensions',\n"
+         "                    'org.gnome.Shell.Extensions', 'OpenExtensionPrefs',\n"
+         "                    new GLib.Variant('(ssa{sv})', [this.uuid, '', {}]),\n"
+         "                    null, Gio.DBusCallFlags.NONE, 10000, null);\n"
+         "            } catch (error) {\n"
+         "                if (!error.message.includes('Already showing a prefs dialog'))\n"
+         "                    console.warn('GJS OSK preferences: ' + error.message);\n"
+         "            } finally {\n"
+         "                busy = false;\n"
+         "            }\n"
+         "        };\n"
+         "        this._pendingVisible = null;\n"),
+        ("layouts TextDecoder",
+         "            layouts = JSON.parse(contentsL);",
+         "            layouts = JSON.parse(new TextDecoder().decode(contentsL));"),
+        ("refresh request token",
+         "        let refresh = () => {\n            (async () => {\n",
+         "        let refresh = () => {\n"
+         "            if (this.waitRefresh) {\n"
+         "                clearTimeout(this.waitRefresh);\n"
+         "                this.waitRefresh = null;\n"
+         "            }\n"
+         "            if (!this.settings) return;\n"
+         "            const request = {};\n"
+         "            this._refreshRequest = request;\n"
+         "            (async () => {\n"),
+        ("drop early prevOpenState",
+         "                let prevOpenState = false;\n"
+         "                if (this.Keyboard != null) {\n"
+         "                    prevOpenState = this.Keyboard.opened;\n"
+         "                }\n"
+         "                let currentMonitors",
+         "                let currentMonitors"),
+        ("waitRefresh timer",
+         "                    this.waitRefresh = setTimeout(refresh, 1000)",
+         "                    this.waitRefresh = setTimeout(() => { this.waitRefresh = null; refresh(); }, 1000)"),
+        ("keycodes TextDecoder + capture state",
+         "                    keycodes = JSON.parse(contents);\n\n                    if (this.Keyboard) {",
+         "                    keycodes = JSON.parse(new TextDecoder().decode(contents));\n\n"
+         "                    const manual = this._pendingVisible ?? this.Keyboard?.openedFromButton;\n"
+         "                    const prevOpenState = this.Keyboard?.opened ?? false;\n"
+         "                    if (this.Keyboard) {"),
+        ("restore visibility after reload",
+         "                    if (prevOpenState) {\n"
+         "                        this.Keyboard.open(null, true);\n"
+         "                        this.openBit.set_boolean('keyboard-visible', true);\n"
+         "                    }\n"
+         "                };\n"
+         "                await extractKeycodes();\n"
+         "                await initializeKeyboard();\n",
+         "                    const restore = this._pendingVisible ?? prevOpenState;\n"
+         "                    this._pendingVisible = null;\n"
+         "                    if (restore) {\n"
+         "                        this.Keyboard.openedFromButton = !!manual;\n"
+         "                        this.Keyboard.open(null, true);\n"
+         "                        this.openBit.set_boolean('keyboard-visible', true);\n"
+         "                    } else if (this.openBit.get_boolean('keyboard-visible')) {\n"
+         "                        this.openBit.set_boolean('keyboard-visible', false);\n"
+         "                    }\n"
+         "                };\n"
+         "                await extractKeycodes();\n"
+         "                if (this.settings && this._refreshRequest === request)\n"
+         "                    await initializeKeyboard();\n"),
+        ("visibility handler guard",
+         "            if (shouldBeVisible !== this.Keyboard?.opened) {\n",
+         "            if (!this.Keyboard || this.Keyboard._kbDestroyed) {\n"
+         "                this._pendingVisible = shouldBeVisible;\n"
+         "                return;\n"
+         "            }\n"
+         "            if (shouldBeVisible !== this.Keyboard.opened) {\n"),
+        ("drop premature initial open",
+         "        if (this.openBit.get_boolean('keyboard-visible') && this.Keyboard) {\n"
+         "            this._openKeyboard(true);\n"
+         "        }\n",
+         ""),
+        ("disable() cancels pending refresh",
+         "    disable() {\n        this.gnomeKeyboardSettings.disconnect(",
+         "    disable() {\n"
+         "        this._refreshRequest = null;\n"
+         "        if (this.waitRefresh) {\n"
+         "            clearTimeout(this.waitRefresh);\n"
+         "            this.waitRefresh = null;\n"
+         "        }\n"
+         "        this.gnomeKeyboardSettings.disconnect("),
+        ("mark destroyed",
+         "        super._init(Main.uiGroup, 'db-keyboard-content');\n",
+         "        super._init(Main.uiGroup, 'db-keyboard-content');\n"
+         "        this.connect('destroy', () => { this._kbDestroyed = true; });\n"),
+        ("start hidden",
+         "        this.add_child(this.box);\n        this.close();\n",
+         "        this.add_child(this.box);\n"
+         "        // Start hidden. An animated close() here can hide a freshly restored\n"
+         "        // keyboard after monitor or input-source changes.\n"
+         "        this.hide();\n"),
+        ("destroy unredirect balance",
+         "    destroy() {\n"
+         "        if (major >= 48) {\n"
+         "            global.display.get_compositor().enable_unredirect()\n"
+         "        }\n",
+         "    destroy() {\n"
+         "        if (this._redirectHeld) {\n"
+         "            global.display.get_compositor().enable_unredirect();\n"
+         "            this._redirectHeld = false;\n"
+         "        }\n"),
+        ("open unredirect once",
+         "    open(noPrep = null, instant = null) {\n"
+         "        if (this.updateCapsLock) this.updateCapsLock()\n"
+         "        if (this.updateNumLock) this.updateNumLock()\n"
+         "        if (noPrep == null || !noPrep) {\n"
+         "            if (major >= 48) {\n"
+         "                global.display.get_compositor().disable_unredirect()\n"
+         "            }\n",
+         "    open(noPrep = null, instant = null) {\n"
+         "        if (major >= 48 && !this._redirectHeld) {\n"
+         "            global.display.get_compositor().disable_unredirect();\n"
+         "            this._redirectHeld = true;\n"
+         "        }\n"
+         "        if (this.updateCapsLock) this.updateCapsLock()\n"
+         "        if (this.updateNumLock) this.updateNumLock()\n"
+         "        if (noPrep == null || !noPrep) {\n"),
+        ("open second unredirect",
+         "        if (noPrep == null || noPrep) {\n"
+         "            if (major >= 48) {\n"
+         "                global.display.get_compositor().disable_unredirect()\n"
+         "            }\n",
+         "        if (noPrep == null || noPrep) {\n"),
+        ("close releases unredirect",
+         "            onComplete: () => {\n                this.opened = false;\n                this.hide();\n",
+         "            onComplete: () => {\n"
+         "                this.opened = false;\n"
+         "                if (this._redirectHeld) {\n"
+         "                    global.display.get_compositor().enable_unredirect();\n"
+         "                    this._redirectHeld = false;\n"
+         "                }\n"
+         "                this.hide();\n"),
+    ]
+    for label, old, new in fixes:
+        s = _sub(s, old, new, 1, label)
+
+    # Settings button: single native "clicked" (was touch-event + button-press -> double fire)
+    s = _sub(s,
+             "                settingsBtn.connect(\"button-press-event\", () => {\n"
+             "                    this.settingsOpenFunction();\n"
+             "                })\n"
+             "                settingsBtn.connect(\"touch-event\", () => {\n"
+             "                    if (Clutter.get_current_event().type() == Clutter.EventType.TOUCH_BEGIN)\n"
+             "                        this.settingsOpenFunction();\n"
+             "                })\n",
+             "                settingsBtn.connect(\"clicked\", () => { this.settingsOpenFunction(); });\n",
+             2, "settings button clicked")
+    s = _sub(s,
+             "            } else {\n"
+             "                item.add_style_class_name(\"regular\");\n"
+             "            }\n"
+             "            item.set_pivot_point(0.5, 0.5)\n",
+             "            } else {\n"
+             "                item.add_style_class_name(\"regular\");\n"
+             "            }\n"
+             "            // Keep the settings button's native click; never repeat it as a typed key.\n"
+             "            if (item.has_style_class_name(\"settings_btn\")) {\n"
+             "                item.button_pressed = item.button_repeat = item.space_motion_handler = null;\n"
+             "                return;\n"
+             "            }\n"
+             "            item.set_pivot_point(0.5, 0.5)\n",
+             1, "settings button skips key handlers")
+    s = _sub(s,
+             "if (item.space_motion_handler !== null && GObject.signal_handler_is_connected(item, item.space_motion_handler)) {",
+             "if (item.space_motion_handler != null && GObject.signal_handler_is_connected(item, item.space_motion_handler)) {",
+             1, "space_motion_handler null/undefined")
+    return s
 
 
 def patch_prefs_js():
@@ -784,6 +1023,19 @@ def patch_prefs_js():
         (
             '                label: "Custom Layout " + (index + 1),',
             '                label: _("Custom Layout ") + (index + 1),',
+        ),
+        # GNOME 50: module-level gettext import is deprecated in prefs; bind the instance gettext
+        (
+            "import { ExtensionPreferences, gettext as _ } from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';",
+            "import { ExtensionPreferences } from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';",
+        ),
+        (
+            "    fillPreferencesWindow(window) {\n",
+            "    fillPreferencesWindow(window) {\n        const _ = this.gettext.bind(this);\n",
+        ),
+        (
+            "            layouts = JSON.parse(contentsL);",
+            "            layouts = JSON.parse(new TextDecoder().decode(contentsL));",
         ),
     ]
 
