@@ -81,6 +81,8 @@
 | **顶栏状态监控与虚拟键盘** | `dbr-sysmon@dbr-w10` + `patch_gjsosk.py` + `fix_ding_rotation.sh` | ✅ 正常 | 顶栏紧凑单胶囊硬件监控弹窗（集成旁路直供/限充、相机助手）；GJS OSK 全量中文 + 68 键；修复 DING Wayland 旋转截断 |
 | **内置分区防护** | udev 规则 | ✅ 正常 | `99-hide-internal-ufs.rules` 隐藏原厂 UFS 小卷，避免误挂载（不影响外接 OTG） |
 | **真 DPMS & 深度睡眠 (`s2idle`)** | `0007..0015` 补丁集 + 全套 `system-sleep` 钩子 | ✅ 阶段 3c 已完成 | 阶段 3c 真 `s2idle` + `bi_tcxo=0` + ADSP/SLPI 100% 休眠 + UFS `spm_lvl=5` + PCIe `deinit→reinit`（`100 ms` 恢复 Wi-Fi 6），实测待机 **`~0.315 W`（`~81 mA`，较 5.3 W 降耗 16.7×、理论约 3.75 天）**，详见 `docs/DBR-W10_待机功耗优化与深度睡眠研究记录.md` |
+| **底部磁吸键盘触点** | 底部 4-Pin Pogo Pin 接口 | ⏳ 未适配 | 仅标准蓝牙模式打字免驱（可配合 `bt-pair-accessory.sh` 配对）；**底部 4 触点供电及私有 Pogo Pin 通信协议尚未在设备树与内核中适配** |
+| **合盖自动息屏（霍尔）** | `gpio113` (`lid-switch`) | ⚠️ 主动屏蔽 | 因 `gpio113` 存在极性反相/幽灵误触风险且会与 `dbr-powerkey-lock` 两段式休眠抢控制权，现由 `dbr-unbind-lid.service` 主动解绑防误黑屏；默认不支持合盖自动息屏 |
 
 ---
 
@@ -429,6 +431,8 @@ sudo sync && sudo reboot
 - [x] **110 面板批次说明与上游现状核查（仅本仓库维护）**：
   - 已在本仓库整理实验性 `110` 面板变体 [`dts/fcam-memfix-110.dts`](dts/fcam-memfix-110.dts)（基于 `dts/fcam-memfix.dts` 保留全部 `DBR-W10` 内存黑洞与相机/按键修复，仅按上游差异将 `panel@0` 切换为 `huawei,dbr-w00-110`，且已验证 `dtc` 编译与 `0011` 阶段 3b 补丁兼容）；**声明：作者无 `110` 实机，未经实机验证、不保证 100% 可用**（且部分 `110` 批次可能搭载联咏 Novatek 触控，需自行替换触控节点与驱动）。
   - **上游核查**：Linux 主线（`torvalds/linux`）已通过提交 `b39e9199fb`（`pinctrl: qcom: sm8250: Add egpio support`）与 `0c77a239ed` 合入 SM8250 EGPIO 支持，无需再向内核主线重复提交（仅 `6.12` LTS 缺失）；`DBR-W10` 内存黑洞与 `110` 变体说明统一在本仓库公开维护，暂不向上游仓库提交未经多批次验证的 PR。
+- [ ] **底部 4-Pin 磁吸键盘触点（Pogo Pin）供电与协议适配**：当前设备树仅实现了顶边给 M-Pencil 无线充电的 `CPS8601` 驱动，**未适配平板底部的 4 金属磁吸触点**。华为官方磁吸键盘若走标准蓝牙 HID 模式打字免驱（可借 `bt-pair-accessory.sh` 配对），但通过底部 4 触点供电/充电或走触点私有通信协议（`hw_pogopin`）目前均不可用，后续需结合实物键盘与原厂 `dtbo` 定位供电 GPIO 与触点通信协议。
+- [ ] **磁吸皮套合盖自动息屏（`gpio113` 霍尔开关）**：由于 `gpio113`（`lid-switch`）存在极性反相/幽灵误报风险，且 `systemd-logind` 默认 `HandleLidSwitch=suspend` 会绕过 `dbr-powerkey-lock` 的两段式休眠，当前通过 `dbr-unbind-lid.service` 主动解绑以避免无盖或皮套反折时随机黑屏/误挂起。后续若有磁吸翻盖皮套需求，须先实测开盖/合盖/反折三种姿态下的 `gpio113` 真实电平，再在 `logind` 中屏蔽 `HandleLidSwitch` 并交由 `dbr-powerkey-lock` 统一接管。
 
 ---
 
